@@ -1,18 +1,10 @@
 from __future__ import annotations
 
-import random
 import unittest
 from typing import Any, Dict, List, Union, Generator
 
 from dispatcher.taskmanager.task.base import GeneratorTask, TaskFailed, TaskRetry
 from dispatcher.taskmanager.backend.request import Request, Response
-
-# ---------------------------------------------------------------------------
-# Seed RNG for deterministic behaviour in the test‑suite.  Using a fixed seed
-# guarantees that, with failure_rate=0.5 and 3 requests, at least one request
-# will fail – satisfying the integration‑test expectation.
-# ---------------------------------------------------------------------------
-random.seed(0)
 
 # ---------------------------------------------------------------------------
 # Helpers to fabricate mock backend responses.

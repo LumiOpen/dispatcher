@@ -1,18 +1,12 @@
 # tests/taskmanager/test_taskmanager_integration.py
 from __future__ import annotations
 
-import random
 import unittest
 from typing import Any, Dict, List
 
 from dispatcher.taskmanager.taskmanager import TaskManager
 from .mocks import MockBackendManager, MockTaskSource
 from .test_generator_task import MockGeneratorTask
-
-# ---------------------------------------------------------------------------
-# Make backend failures deterministic for the suite.
-# ---------------------------------------------------------------------------
-random.seed(42)
 
 # ---------------------------------------------------------------------------
 # Task-source that yields our MockGeneratorTask objects
@@ -154,16 +148,14 @@ class TestTaskManagerGeneratorIntegration(unittest.TestCase):
         tasks_data = [{"id": i, "prompt1": f"Task {i} Content"} for i in range(num_tasks)]
 
         src = MockGeneratorTaskSource(tasks_data, mode="single", batch_size=1)
-        backend = MockBackendManager(delay=0.001, failure_rate=0.5)
+        backend = MockBackendManager(fail_request=lambda req: req.content["prompt"] == "Task 1 Content")
         TaskManager(num_workers=1).process_tasks(src, backend)
 
         self.assertTrue(src.is_exhausted)
         self.assertEqual(len(src.saved_results), num_tasks)
         self.assertEqual(len(backend.processed_requests), num_tasks)
 
-        # We seeded RNG to guarantee at least one failure.
-        self.assertGreater(len(backend.failed_requests), 0)
-        self.assertLess(len(backend.failed_requests), num_tasks)
+        self.assertEqual(len(backend.failed_requests), 1)
 
         # Spot-check mapping of successes & errors
         for i, payload in enumerate(tasks_data):
