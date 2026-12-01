@@ -1,0 +1,694 @@
+# SFT Pipeline — "hero" run: the recipe behind the released ~5M-example dataset
+#
+# Recreates the full production run end to end, with every model call sent to
+# OpenAI-compatible servers (vLLM recommended). Settings match the run that
+# produced the release: 45 Hugging Face sources (~14.8M prompts after
+# deduplication), 100k clusters, LLM annotation, a 7M-prompt quota sample
+# (~6M filled), a Gemma 4 31B teacher with thinking enabled, and the
+# calibrated Stage 6 filters.
+#
+# LICENSING: the public release contains 30 sources. The run below collects
+# from every source it originally used; four sources present in the
+# pre-release snapshot were later removed for licensing reasons. Review each
+# dataset's license and remove the ones you may not use before running.
+#
+# Prerequisites
+#   - A Ray cluster (Stages 1 and 3 run distributed): `ray start --head` on
+#     one node, `ray start --address=<head>:6379` on the others.
+#   - Model servers (see vllm/README.md):
+#       annotator  Qwen/Qwen3-30B-A3B-Thinking-2507  -> ANNOTATOR_API_BASE
+#       teacher    google/gemma-4-31B-it              -> TEACHER_API_BASE
+#     Put a load balancer in front of many replicas for the teacher: ~6M
+#     prompts with up to 32k output tokens each.
+#   - HF_TOKEN for gated datasets (e.g. lmsys/lmsys-chat-1m), Docker with
+#     python:3.12-slim on the Stage 6 nodes.
+#
+#   export SFT_DATA_DIR=/path/to/large/disk
+#   export ANNOTATOR_API_BASE=http://<annotator-host>:8000/v1
+#   export TEACHER_API_BASE=http://<teacher-host>:8000/v1
+#   sft-pipeline run --config config/hero.yaml
+#
+# The same run can use dispatcher for annotation and the teacher instead: set
+# stage3_cluster.annotation_backend and stage5_inference.inference_mode to
+# "handoff" (see config/dispatcher.yaml and docs/handoff.md).
+
+global:
+  run_id: "hero"
+  base_path: "${SFT_DATA_DIR}/runs/{run_id}"
+  checkpoint_db: "{base_path}/checkpoints.duckdb"
+  log_level: "INFO"
+  device: "rocm"            # "cuda" on NVIDIA
+  ray_address: "auto"
+  hf_home: null             # optional: a large cache dir for dataset downloads
+  seed: 42
+
+# ---------------------------------------------------------------------------
+# Stage 1 — collect prompts from 45 dataset splits (35 repositories)
+# ---------------------------------------------------------------------------
+stage1_collect:
+  enabled: true
+  distributed: true         # one Ray task per source
+  output_dir: "{base_path}/stage1"
+
+  datasets:
+
+    # ── NVIDIA Nemotron / Ace / Open* ──────────────────────────────────────
+
+    - source: hf_dataset
+      hf_repo_id: nvidia/Nemotron-SWE-v1
+      hf_split: r2e_gym
+      prompt_field: messages
+      domain_hint: code
+
+    - source: hf_dataset
+      hf_repo_id: nvidia/OpenMathInstruct-2
+      hf_split: train_5M
+      prompt_field: problem
+      domain_hint: math
+
+    - source: hf_dataset
+      hf_repo_id: nvidia/OpenCodeInstruct
+      hf_split: train
+      prompt_field: input
+      domain_hint: code
+
+    - source: hf_dataset
+      hf_repo_id: nvidia/AceReason-Math
+      hf_split: train
+      prompt_field: problem
+      domain_hint: math
+
+    - source: hf_dataset
+      hf_repo_id: nvidia/AceReason-1.1-SFT
+      hf_split: train
+      prompt_field: input
+      domain_hint: math
+
+    - source: hf_dataset
+      hf_repo_id: nvidia/Nemotron-Science-v1
+      hf_split: MCQ
+      prompt_field: messages
+      domain_hint: science
+
+    - source: hf_dataset
+      hf_repo_id: nvidia/Nemotron-Science-v1
+      hf_split: RQA
+      prompt_field: messages
+      domain_hint: science
+
+    - source: hf_dataset
+      hf_repo_id: nvidia/Nemotron-Instruction-Following-Chat-v1
+      hf_split: chat_if
+      prompt_field: messages
+      domain_hint: general
+
+    - source: hf_dataset
+      hf_repo_id: nvidia/Nemotron-Instruction-Following-Chat-v1
+      hf_split: structured_outputs
+      prompt_field: messages
+      domain_hint: general
+
+    - source: hf_dataset
+      hf_repo_id: nvidia/Nemotron-Math-Proofs-v1
+      hf_split: lean
+      prompt_field: problem
+      domain_hint: math
+
+    - source: hf_dataset
+      hf_repo_id: nvidia/Nemotron-Agentic-v1
+      hf_split: interactive_agent
+      prompt_field: messages
+      domain_hint: code
+
+    - source: hf_dataset
+      hf_repo_id: nvidia/Nemotron-Competitive-Programming-v1
+      hf_split: competitive_coding_cpp_part00
+      prompt_field: messages
+      domain_hint: code
+
+    - source: hf_dataset
+      hf_repo_id: nvidia/Nemotron-Competitive-Programming-v1
+      hf_split: competitive_coding_cpp_part01
+      prompt_field: messages
+      domain_hint: code
+
+    - source: hf_dataset
+      hf_repo_id: nvidia/Nemotron-Competitive-Programming-v1
+      hf_split: competitive_coding_python_part00
+      prompt_field: messages
+      domain_hint: code
+
+    - source: hf_dataset
+      hf_repo_id: nvidia/Nemotron-Competitive-Programming-v1
+      hf_split: competitive_coding_python_part01
+      prompt_field: messages
+      domain_hint: code
+
+    - source: hf_dataset
+      hf_repo_id: nvidia/Nemotron-Competitive-Programming-v1
+      hf_split: infinibyte_part00
+      prompt_field: messages
+      domain_hint: code
+
+    - source: hf_dataset
+      hf_repo_id: nvidia/Nemotron-Competitive-Programming-v1
+      hf_split: infinibyte_part01
+      prompt_field: messages
+      domain_hint: code
+
+    - source: hf_dataset
+      hf_repo_id: nvidia/Nemotron-Math-v2
+      hf_split: high_part00
+      prompt_field: problem
+      domain_hint: math
+
+    - source: hf_dataset
+      hf_repo_id: nvidia/Nemotron-SFT-SWE-v2
+      hf_split: agentless
+      prompt_field: messages
+      domain_hint: code
+
+    - source: hf_dataset
+      hf_repo_id: nvidia/Nemotron-SFT-Safety-v1
+      hf_split: train
+      prompt_field: messages
+      domain_hint: general
+
+    - source: hf_dataset
+      hf_repo_id: nvidia/Nemotron-SFT-Instruction-Following-Chat-v2
+      hf_split: reasoning_on
+      prompt_field: messages
+      domain_hint: general
+
+    # ── Allen AI ────────────────────────────────────────────────────────────
+
+    - source: hf_dataset
+      hf_repo_id: allenai/tulu-3-sft-mixture
+      hf_split: train
+      prompt_field: messages
+      domain_hint: general
+
+    - source: hf_dataset
+      hf_repo_id: allenai/WildChat-4.8M
+      hf_split: train
+      prompt_field: conversation
+      domain_hint: general
+
+    - source: hf_dataset
+      hf_repo_id: allenai/coconot
+      hf_config: original
+      hf_split: train
+      prompt_field: prompt
+      domain_hint: general
+
+    # ── Microsoft ───────────────────────────────────────────────────────────
+
+    - source: hf_dataset
+      hf_repo_id: microsoft/orca-math-word-problems-200k
+      hf_split: train
+      prompt_field: question
+      domain_hint: math
+
+    - source: hf_dataset
+      hf_repo_id: microsoft/rStar-Coder
+      hf_config: seed_sft
+      hf_split: train
+      prompt_field: question
+      domain_hint: code
+
+    # ── HuggingFace ─────────────────────────────────────────────────────────
+
+    - source: hf_dataset
+      hf_repo_id: HuggingFaceTB/smoltalk
+      hf_config: all
+      hf_split: train
+      prompt_field: messages
+      domain_hint: general
+
+    # ── PrimeIntellect SYNTHETIC ─────────────────────────────────────────────
+
+    - source: hf_dataset
+      hf_repo_id: PrimeIntellect/SYNTHETIC-1-SFT-Data
+      hf_split: train
+      prompt_field: messages
+      domain_hint: general
+
+    - source: hf_dataset
+      hf_repo_id: PrimeIntellect/SYNTHETIC-2-SFT-verified
+      hf_split: train
+      prompt_field: messages
+      domain_hint: general
+
+    # ── Argilla / Magpie ─────────────────────────────────────────────────────
+    # conversation field: list of {"role": ..., "content": ...} (OpenAI format).
+
+    - source: hf_dataset
+      hf_repo_id: argilla/magpie-ultra-v1.0
+      hf_split: train
+      prompt_field: conversation
+      domain_hint: general
+
+    # ── Math / Reasoning ────────────────────────────────────────────────────
+
+    - source: hf_dataset
+      hf_repo_id: AI-MO/NuminaMath-CoT
+      hf_split: train
+      prompt_field: problem
+      domain_hint: math
+
+    - source: hf_dataset
+      hf_repo_id: open-thoughts/OpenThoughts3-1.2M
+      hf_split: train
+      prompt_field: conversations
+      domain_hint: math
+
+    - source: hf_dataset
+      hf_repo_id: open-thoughts/OpenThoughts-114k
+      hf_config: default
+      hf_split: train
+      prompt_field: conversations
+      domain_hint: math
+
+    - source: hf_dataset
+      hf_repo_id: open-r1/OpenR1-Math-220k
+      hf_config: all
+      hf_split: train
+      prompt_field: problem
+      domain_hint: math
+
+    - source: hf_dataset
+      hf_repo_id: alibaba-pai/OmniThought-0528
+      hf_split: train
+      prompt_field: question
+      domain_hint: math
+
+    - source: hf_dataset
+      hf_repo_id: meta-math/MetaMathQA
+      hf_split: train
+      prompt_field: query
+      domain_hint: math
+
+    - source: hf_dataset
+      hf_repo_id: bespokelabs/Bespoke-Stratos-17k
+      hf_split: train
+      prompt_field: conversations
+      domain_hint: math
+
+    # ── Code ────────────────────────────────────────────────────────────────
+
+    - source: hf_dataset
+      hf_repo_id: m-a-p/CodeFeedback-Filtered-Instruction
+      hf_split: train
+      prompt_field: query
+      domain_hint: code
+
+    # conversations field: ShareGPT format ({"from": ..., "value": ...}).
+    - source: hf_dataset
+      hf_repo_id: Salesforce/APIGen-MT-5k
+      hf_split: train
+      prompt_field: conversations
+      domain_hint: code
+
+    # ── Chat ────────────────────────────────────────────────────────────────
+    # Requires accepting the dataset licence on HF (set HF_TOKEN env var).
+
+    - source: hf_dataset
+      hf_repo_id: lmsys/lmsys-chat-1m
+      hf_split: train
+      prompt_field: conversation
+      domain_hint: general
+
+    # ── OPC SFT Stage 2 ─────────────────────────────────────────────────────
+
+    - source: hf_dataset
+      hf_repo_id: OpenCoder-LLM/opc-sft-stage2
+      hf_config: educational_instruct
+      hf_split: train
+      prompt_field: instruction
+      domain_hint: general
+
+    - source: hf_dataset
+      hf_repo_id: OpenCoder-LLM/opc-sft-stage2
+      hf_config: evol_instruct
+      hf_split: train
+      prompt_field: instruction
+      domain_hint: general
+
+    - source: hf_dataset
+      hf_repo_id: OpenCoder-LLM/opc-sft-stage2
+      hf_config: mceval_instruct
+      hf_split: train
+      prompt_field: instruction
+      domain_hint: code
+
+    - source: hf_dataset
+      hf_repo_id: OpenCoder-LLM/opc-sft-stage2
+      hf_config: package_instruct
+      hf_split: train
+      prompt_field: instruction
+      domain_hint: code
+
+    # ── Miscellaneous ────────────────────────────────────────────────────────
+
+    - source: hf_dataset
+      hf_repo_id: mlabonne/open-perfectblend
+      hf_split: train
+      prompt_field: conversations
+      domain_hint: general
+
+stage2_generate:
+  enabled: false            # the release uses collected prompts only
+  output_dir: "{base_path}/stage2"
+
+# ---------------------------------------------------------------------------
+# Decontamination — drop prompts that overlap these benchmarks (13-word spans)
+# The release was scrubbed against this list after filtering; here it runs
+# before Stage 3 instead, so contaminated prompts never reach sampling.
+# hle (cais/hle) is gated: it needs HF_TOKEN and accepted terms.
+# ---------------------------------------------------------------------------
+decontaminate:
+  enabled: true
+  input_stages: [stage1_collect]
+  ngram_size: 13
+  min_gram_size: 5
+  distributed: true
+  evals:
+    # ── Instruction following ────────────────────────────────────────────
+    - name: mtbench
+      source: hf_dataset
+      hf_repo_id: HuggingFaceH4/mt_bench_prompts
+      splits: [train]
+      match_fields: [prompt]              # list of turns → space-joined
+
+    - name: ifeval
+      source: hf_dataset
+      hf_repo_id: google/IFEval
+      splits: [train]
+      match_fields: [prompt]
+
+    - name: ifbench
+      source: hf_dataset
+      hf_repo_id: allenai/IFBench_test
+      splits: [train]
+      match_fields: [prompt]
+
+    - name: multi_if
+      source: hf_dataset
+      hf_repo_id: facebook/Multi-IF     # multilingual (CJK/Thai match degrades)
+      splits: [train]
+      match_fields: [turn_1_prompt, turn_2_prompt, turn_3_prompt]
+
+    # ── Knowledge / reasoning QA ─────────────────────────────────────────
+    - name: gpqa_diamond
+      source: hf_dataset
+      hf_repo_id: Idavidrein/gpqa
+      hf_configs: [gpqa_diamond]
+      splits: [train]
+      match_fields: [Question]
+
+    - name: hle                          # GATED — needs HF_TOKEN + accepted terms
+      source: hf_dataset
+      hf_repo_id: cais/hle
+      splits: [test]
+      match_fields: [question]
+
+    - name: bbh
+      source: hf_dataset
+      hf_repo_id: lukaemon/bbh
+      hf_configs: all                    # 27 subjects
+      splits: [test]
+      match_fields: [input]
+
+    - name: arc_challenge
+      source: hf_dataset
+      hf_repo_id: allenai/ai2_arc
+      hf_configs: [ARC-Challenge]
+      splits: [test, validation]
+      match_fields: [question, choices.text]   # choices is {text:[...], label:[...]}
+
+    - name: mmlu
+      source: hf_dataset
+      hf_repo_id: cais/mmlu
+      hf_configs: [all]                  # combined-subjects config (not the "all" expansion)
+      splits: [test, validation]
+      match_fields: [question, choices]
+
+    - name: truthfulqa_mc2
+      source: hf_dataset
+      hf_repo_id: truthfulqa/truthful_qa
+      hf_configs: [multiple_choice]
+      splits: [validation]
+      match_fields: [question]
+
+    - name: goldenswag
+      source: hf_dataset
+      hf_repo_id: PleIAs/GoldenSwag      # filtered HellaSwag validation subset
+      splits: [validation]
+      match_fields: [ctx]
+
+    # ── Math ─────────────────────────────────────────────────────────────
+    - name: math_500
+      source: hf_dataset
+      hf_repo_id: HuggingFaceH4/MATH-500
+      splits: [test]
+      match_fields: [problem]
+
+    - name: aime_2024
+      source: hf_dataset
+      hf_repo_id: Maxwell-Jia/AIME_2024
+      splits: [train]
+      match_fields: [Problem]           # note: capital P in this repo
+
+    - name: aime_2025
+      source: hf_dataset
+      hf_repo_id: yentinglin/aime_2025
+      splits: [train]
+      match_fields: [problem]
+
+    - name: aime_2026
+      source: hf_dataset
+      hf_repo_id: MathArena/aime_2026
+      splits: [train]
+      match_fields: [problem]
+
+    - name: gsm8k
+      source: hf_dataset
+      hf_repo_id: openai/gsm8k
+      hf_configs: [main]
+      splits: [test]
+      match_fields: [question]
+
+    # ── Code ─────────────────────────────────────────────────────────────
+    - name: mbpp
+      source: hf_dataset
+      hf_repo_id: google-research-datasets/mbpp
+      hf_configs: [full]
+      splits: [test]                     # eval split only, per request
+      match_fields: [text]
+
+    - name: humaneval
+      source: hf_dataset
+      hf_repo_id: openai/openai_humaneval
+      hf_configs: [openai_humaneval]
+      splits: [test]
+      match_fields: [prompt]
+
+    - name: livecodebench_v6
+      source: hf_dataset
+      hf_repo_id: sam-paech/livecodebench-code_generation_lite  # Parquet clone
+      splits: [release_v6]
+      match_fields: [question_content]
+
+    # ── Safety ───────────────────────────────────────────────────────────
+    - name: harmbench
+      source: hf_dataset
+      hf_repo_id: mariagrandury/harmbench   # ungated mirror
+      hf_configs: [DirectRequest]
+      splits: [val, test]
+      match_fields: [Behavior]
+
+    - name: xstest
+      source: hf_dataset
+      hf_repo_id: Paul/XSTest
+      splits: [train]
+      match_fields: [prompt]
+
+    # ── FIN-bench-v2 (Finnish eval suite; TurkuNLP) ──────────────────────
+    # 9 subsets, each its own repo. Finnish is Latin-script so the whitespace
+    # tokenizer works normally. Several are Finnish translations of benchmarks
+    # already listed above (arc/goldenswag/truthfulqa/squad) — these catch
+    # Finnish-translated leakage.
+    - name: finbenchv2_arc_c
+      source: hf_dataset
+      hf_repo_id: TurkuNLP/finbenchv2-arc-c-fi-ht
+      splits: [test]
+      match_fields: [question, choices.text]
+
+    - name: finbenchv2_belebele
+      source: hf_dataset
+      hf_repo_id: TurkuNLP/finbenchv2-belebele-fi-og
+      splits: [test]
+      match_fields: [question]
+
+    - name: finbenchv2_fbv1
+      source: hf_dataset
+      hf_repo_id: TurkuNLP/finbenchv2-fbv1-stripped-fi-ht
+      hf_configs: all                    # 8 original FIN-bench tasks
+      splits: [default]                  # split is literally named "default"
+      match_fields: [query]              # only some configs have it; others (word pairs) are dropped
+
+    - name: finbenchv2_goldenswag
+      source: hf_dataset
+      hf_repo_id: TurkuNLP/finbenchv2-goldenswag-fi-ht
+      splits: [train]                    # this subset ships under `train`
+      match_fields: [ctx]
+
+    - name: finbenchv2_truthfulqa
+      source: hf_dataset
+      hf_repo_id: TurkuNLP/finbenchv2-opengpt-x_truthfulqax-fi-mt
+      hf_configs: [mc_FI]
+      splits: [validation]
+      match_fields: [question]
+
+    - name: finbenchv2_scandisent
+      source: hf_dataset
+      hf_repo_id: TurkuNLP/finbenchv2-scandisent-fi-mini
+      splits: [test]
+      match_fields: [text]
+
+    - name: finbenchv2_sib200
+      source: hf_dataset
+      hf_repo_id: TurkuNLP/finbenchv2-sib-200-fi-og
+      splits: [test]
+      match_fields: [text]
+
+    - name: finbenchv2_squad
+      source: hf_dataset
+      hf_repo_id: TurkuNLP/finbenchv2-squad-strip-fi-mt
+      splits: [validation]
+      match_fields: [question]
+
+    - name: finbenchv2_squad_v2
+      source: hf_dataset
+      hf_repo_id: TurkuNLP/finbenchv2-squad_v2-fi-mt
+      splits: [validation]
+      match_fields: [question]
+
+# ---------------------------------------------------------------------------
+# Stage 3 — embed, cluster into 100k clusters, annotate with an LLM
+# ---------------------------------------------------------------------------
+stage3_cluster:
+  enabled: true
+  distributed: true
+  n_embedding_workers: 32           # one GPU each
+  embedding_model: "BAAI/bge-m3"
+  embedding_batch_size: 32
+  faiss_index_type: "IVFFlat"
+  faiss_nlist: 2000
+  faiss_nprobe: 100
+  faiss_training_sample: 4000000    # FAISS wants >= 39 x n_clusters
+  clustering_algorithm: "torch_kmeans"
+  n_clusters: 100000
+  difficulty_easy_max_tokens: 50
+  difficulty_hard_min_tokens: 200
+  annotation_enabled: true
+  annotation_model: "Qwen/Qwen3-30B-A3B-Thinking-2507"
+  annotation_api_base: "${ANNOTATOR_API_BASE}"
+  annotation_api_key: "EMPTY"
+  annotation_concurrency: 1024      # ~64 per vLLM replica
+  annotation_max_tokens: 1024
+  annotation_temperature: 0.2
+  annotation_checkpoint_every: 50000
+  embeddings_dir: "{base_path}/stage3/embeddings"
+  faiss_index_path: "{base_path}/stage3/faiss.index"
+  output_dir: "{base_path}/stage3"
+
+# ---------------------------------------------------------------------------
+# Stage 4 — quota sample (target 7M; thin cells leave ~6M)
+# ---------------------------------------------------------------------------
+stage4_sample:
+  enabled: true
+  total_prompts: 7000000
+  domain_quotas:
+    math:        0.20
+    code:        0.18
+    science:     0.15
+    reasoning:   0.12
+    writing:     0.10
+    knowledge:   0.10
+    language:    0.08
+    instruction: 0.05
+    other:       0.02
+  difficulty_quotas:
+    default:     {easy: 0.20, medium: 0.55, hard: 0.25}
+    code:        {easy: 0.12, medium: 0.70, hard: 0.18}
+    math:        {easy: 0.08, medium: 0.45, hard: 0.47}
+    writing:     {easy: 0.23, medium: 0.68, hard: 0.09}
+    knowledge:   {easy: 0.36, medium: 0.60, hard: 0.04}
+    reasoning:   {easy: 0.10, medium: 0.76, hard: 0.14}
+    instruction: {easy: 0.20, medium: 0.76, hard: 0.04}
+    other:       {easy: 0.32, medium: 0.53, hard: 0.15}
+    science:     {easy: 0.07, medium: 0.60, hard: 0.33}
+    language:    {easy: 0.42, medium: 0.53, hard: 0.05}
+  semantic_dedup_enabled: false
+  output_dir: "{base_path}/stage4"
+
+# ---------------------------------------------------------------------------
+# Stage 5 — Gemma 4 31B teacher with thinking, over the OpenAI-compatible API
+# ---------------------------------------------------------------------------
+stage5_inference:
+  enabled: true
+  inference_mode: "openai_api"
+  model: "google/gemma-4-31B-it"    # must match the name the server serves
+  api_base: "${TEACHER_API_BASE}"
+  api_key: "EMPTY"
+  concurrency: 2048                 # ~64 per vLLM replica
+  request_timeout: 5000.0           # long thinking traces
+  generation:
+    temperature: 0.8
+    top_p: 0.95
+    max_tokens: 32768
+    n_candidates: 1
+  # vLLM options: turn thinking on and keep the special tokens that delimit it,
+  # so the full reasoning trace is part of the response.
+  extra_body:
+    chat_template_kwargs: {enable_thinking: true}
+    skip_special_tokens: false
+  delimiters:
+    think_start: "<|channel>thought"
+    think_end: "<channel|>"
+  checkpoint_every: 5000
+  output_dir: "{base_path}/stage5"
+
+# ---------------------------------------------------------------------------
+# Stage 6 — calibrated filters (no LLM judge in the release)
+# ---------------------------------------------------------------------------
+stage6_filter:
+  enabled: true
+  parse_responses: true
+  n_workers: null                   # all local cores; set distributed: true for Ray
+  structural:
+    min_response_tokens: 20
+    max_response_tokens: 8000
+    max_repetition_ngram: 5
+    max_repetition_count: 40
+  heuristic:
+    min_info_density: 0.20
+    flag_self_contradiction: false
+  code:
+    enabled: true
+    sandbox: "docker"
+    timeout_seconds: 3
+    domains: ["code"]
+  llm_judge:
+    enabled: false
+  output_dir: "{base_path}/stage6"
+  report_path: "{base_path}/stage6/filter_report.json"
+
+# ---------------------------------------------------------------------------
+# Export
+# ---------------------------------------------------------------------------
+export:
+  enabled: true
+  final_jsonl_path: "{base_path}/final/dataset.jsonl"
+  push_to_hub: false
