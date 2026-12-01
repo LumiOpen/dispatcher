@@ -433,7 +433,11 @@ dispatcher-server --infile INPUT --outfile OUTPUT [options]
 
 ### Checkpoint and resume
 
-The server writes a checkpoint file (default: `output.jsonl.checkpoint`) tracking how many lines have been successfully written. On restart with the same `--infile` and `--outfile`, it seeks to that position automatically and resumes. In-flight items that were never submitted are reissued.
+The dispatcher server writes a checkpoint file (default: `output.jsonl.checkpoint`) to make resume faster. It records the last written work id and the input and output byte offsets. On restart, the server seeks to those positions and scans later output lines and their matching input lines. Without a checkpoint, it must scan both files from the start; this uses bounded memory but can take time and generate substantial I/O for large jobs.
+
+A checkpoint can lag behind the output when results are written after the last checkpoint. The server scans forward from the saved positions to find those results. After a node crash, a checkpoint can instead point past the surviving output because the checkpoint was synced to disk while output was only flushed. If its output offset is beyond the file's end, the server warns, ignores the checkpoint for that restart, and scans both files from the start. A wrong offset that still lies inside the output file will not trigger this check. In-flight items that were never submitted are reissued.
+
+To regenerate output from scratch for the same input, pass a new `--outfile`, or delete both the output file and its checkpoint. A new `--outfile` gets a fresh checkpoint path by default. If you set `--checkpoint` explicitly, use a fresh checkpoint path too.
 
 Nothing special is needed to resume — just re-run the same `dispatcher-server` command.
 

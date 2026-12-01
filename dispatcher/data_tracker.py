@@ -144,37 +144,47 @@ class DataTracker:
         return self._lock_stats.snapshot(now, active_hold_seconds=active_hold_seconds)
 
     def _load_checkpoint(self):
-        # If a checkpoint file exists and is non-empty, load its state.
+        # Rebuild progress on startup so every input row still maps to its output line.
+        # The checkpoint is only a lower bound and can lag behind a crash. The output
+        # file is the authority on what was durably written. Begin at the checkpoint's
+        # position, or at the start when there is none. Then scan the output to its true
+        # end, advancing the input in lockstep.
+        cp = {}
         if os.path.exists(self.checkpoint_path) and os.path.getsize(self.checkpoint_path) > 0:
             try:
                 with open(self.checkpoint_path, "r") as f:
                     cp = json.load(f)
             except json.JSONDecodeError:
-                cp = {}
-            self.last_processed_work_id = cp.get("last_processed_work_id", -1)
-            self.input_offset = cp.get("input_offset", 0)
-            self.infile.seek(self.input_offset)
-            self.outfile.seek(cp.get("output_offset", 0))
+                logging.warning("Invalid checkpoint JSON; recovering from output start.")
 
-            # Any lines after the output_offset in in output_file have been
-            # completed after the checkpoint is written, so we need to move
-            # past them in both the outfile and the infile
-            extra_lines = self.outfile.readlines()
-            extra_count = len(extra_lines)
+        if cp.get("output_offset", 0) > os.path.getsize(self.outfile_path):
+            logging.warning("Checkpoint is ahead of output; recovering from output start.")
+            cp = {}
 
-            # For each extra line in the output, discard one line from the input.
-            for _ in range(extra_count):
-                self.infile.readline()
+        self.last_processed_work_id = cp.get("last_processed_work_id", -1)
+        self.input_offset = cp.get("input_offset", 0)
+        self.infile.seek(self.input_offset)
+        self.outfile.seek(cp.get("output_offset", 0))
 
-            self.last_processed_work_id += extra_count
-            self.next_work_id = self.last_processed_work_id + 1
+        # Stream the remaining output and count only complete, matched lines.
+        last_complete = self.outfile.tell()
+        while line := self.outfile.readline():
+            if not line.endswith(b"\n"):
+                logging.warning("Incomplete output line; truncating from byte %s", last_complete)
+                break
+            if not self.infile.readline():
+                logging.warning("Output has more lines than input; truncating from byte %s", last_complete)
+                break
+            self.last_processed_work_id += 1
+            last_complete = self.outfile.tell()
+        if self.outfile.tell() != last_complete:
+            self.outfile.truncate(last_complete)
+        self.outfile.seek(last_complete)
 
-            logging.info(f"Loaded checkpoint: last_processed_work_id={self.last_processed_work_id}, "
-                         f"input_offset={self.input_offset}, output_offset={self.outfile.tell()}")
-        else:
-            self.last_processed_work_id = -1
-            self.next_work_id = 0
-            logging.info("No checkpoint found; starting fresh.")
+        self.input_offset = self.infile.tell()
+        self.next_work_id = self.last_processed_work_id + 1
+        logging.info(f"Recovered: last_processed_work_id={self.last_processed_work_id}, "
+                     f"input_offset={self.input_offset}, output_offset={self.outfile.tell()}")
 
     def all_work_complete(self) -> bool:
         """
@@ -330,7 +340,19 @@ class DataTracker:
         """
         Internal work completion logic. Assumes the caller holds the state lock.
         """
+        normalized = []
         for work_id, result in batch:
+            if not isinstance(result, str):
+                raise ValueError(f"Missing result for work item {work_id}")
+            if result.endswith("\r\n"):
+                result = result[:-2]
+            elif result.endswith("\n"):
+                result = result[:-1]
+            if "\n" in result or "\r" in result:
+                raise ValueError(f"Result for work item {work_id} contains a line break")
+            normalized.append((work_id, result))
+
+        for work_id, result in normalized:
             if work_id <= self.last_processed_work_id or work_id in self.pending_write:
                 logging.warning(f"Duplicate completion for row {work_id}; discarding.")
             elif work_id not in self.issued:

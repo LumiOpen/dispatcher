@@ -3,7 +3,7 @@ import uvicorn
 import logging
 import threading
 import time
-from fastapi import FastAPI, Query, Body
+from fastapi import FastAPI, Query, Body, HTTPException
 from pydantic import BaseModel
 
 from dispatcher.models import (
@@ -72,7 +72,10 @@ def submit_results(batch: BatchResultSubmission):
     global dt
     # TODO how do i get success count?
     success_count = len(batch.items)
-    dt.complete_work_batch([(i.work_id, i.result) for i in batch.items])
+    try:
+        dt.complete_work_batch([(i.work_id, i.result) for i in batch.items])
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     return BatchResultResponse(status=WorkStatus.OK, count=success_count)
 
 @app.post("/release", response_model=ReleaseWorkResponse)
