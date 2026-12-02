@@ -11,7 +11,13 @@ setup(
         "requests",
     ],
     extras_require={
+        "worker": [
+            "openai>=1",
+        ],
         "dev": [
+            "httpx",
+            "httpx2",
+            "openai>=1",
             "pytest",
             "responses",
             "pytest-cov",

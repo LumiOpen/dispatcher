@@ -28,10 +28,12 @@ SESSION_NAME=dispatcher-server-<name>   # defaults to dispatcher-server
   repo root, when the script is run from `examples/backlog_inference/`), so
   no config line is needed when running from the in-tree example. Override
   only if you want to point at a checkout outside this tree. The server
-  installs the package on startup (`SKIP_DISPATCHER_INSTALL=0` default);
-  workers default to `SKIP_DISPATCHER_INSTALL=1` because the server has
-  already installed it — unset it on the worker side only if you want each
-  worker to reinstall.
+  installs the base package on startup (`SKIP_DISPATCHER_INSTALL=0` default).
+  Before starting workers, install `dispatcher[worker]` in their Python
+  environment (for example, `pip install -e '../../[worker]'` from this directory).
+  Workers default to `SKIP_DISPATCHER_INSTALL=1` to avoid
+  concurrent installs; set it to `0` on the worker side to install the worker
+  extra under a lock when it is not already available.
 - **`WORK_TIMEOUT`** (default in the launcher is fine for most cases) is the
   per-item timeout and should be **calibrated to the task's generation
   length**: 32k+ token generations want **5000+ seconds**, short generations

@@ -69,7 +69,7 @@ unset PYTHONEXECUTABLE
 mkdir -p logs pythonuserbase
 export PYTHONUSERBASE="$(pwd)/pythonuserbase"
 
-pip install --force-reinstall --no-cache-dir git+https://github.com/LumiOpen/dispatcher.git@${DISPATCHER_BRANCH}
+pip install --force-reinstall --no-cache-dir "dispatcher[worker] @ git+https://github.com/LumiOpen/dispatcher.git@${DISPATCHER_BRANCH}"
 
 # dispatcher server will run on the first node, before we launch the worker
 # tasks.
@@ -84,7 +84,7 @@ singularity exec  \
     # variables spread across different scopes are fun.
     export PYTHONUSERBASE=${PYTHONUSERBASE}
     echo PYTHONUSERBASE is $PYTHONUSERBASE
-    pip install --force-reinstall --no-cache-dir git+https://github.com/LumiOpen/dispatcher.git@$DISPATCHER_BRANCH
+    pip install --force-reinstall --no-cache-dir \"dispatcher[worker] @ git+https://github.com/LumiOpen/dispatcher.git@$DISPATCHER_BRANCH\"
 
     # dispatcher server will run on the first node, before we launch the worker
     # tasks.

@@ -25,9 +25,8 @@ class TestTaskManager(unittest.TestCase):
     
     def test_backend_failures(self):
         """Test that TaskManager handles backend failures."""
-        # Create mock components with a high failure rate
         task_source = MockTaskSource(3)
-        backend_manager = MockBackendManager(failure_rate=0.5)
+        backend_manager = MockBackendManager(fail_request=lambda req: req.context == "req_1")
         
         # Create the task manager
         task_manager = TaskManager(num_workers=1)

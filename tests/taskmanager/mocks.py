@@ -1,5 +1,4 @@
 import time
-import random
 from typing import Dict, Any, List, Optional, Tuple
 
 from dispatcher.taskmanager.task.base import Task
@@ -101,19 +100,19 @@ class MockTaskSource(TaskSource):
 class MockBackendManager(BackendManager):
     """A mock backend manager for testing."""
     
-    def __init__(self, transform_fn=None, delay=0, failure_rate=0, always_healthy=True):
+    def __init__(self, transform_fn=None, delay=0, fail_request=None, always_healthy=True):
         """
         Initialize a mock backend manager.
         
         Args:
             transform_fn: Function to transform requests into results
             delay: Seconds to delay each request (simulates processing time)
-            failure_rate: Probability (0-1) that a request will fail
+            fail_request: Optional predicate selecting requests that should fail
             always_healthy: Whether the backend always reports as healthy
         """
         self.transform_fn = transform_fn or (lambda r: {"result": f"Result for {r.content.get('prompt', 'unknown')}"})
         self.delay = delay
-        self.failure_rate = failure_rate
+        self.fail_request = fail_request
         self.always_healthy = always_healthy
         self.processed_requests = []
         self.failed_requests = []
@@ -127,8 +126,7 @@ class MockBackendManager(BackendManager):
         if self.delay > 0:
             time.sleep(self.delay)
         
-        # Simulate random failures
-        if self.failure_rate > 0 and random.random() < self.failure_rate:
+        if self.fail_request and self.fail_request(request):
             self.failed_requests.append(request)
             return Response.from_error(request, RuntimeError(f"Simulated failure for request: {request.content}"))
         
