@@ -9,10 +9,15 @@ setup(
         "uvicorn>=0.34,<0.35",
         "pydantic",
         "requests",
-        "openai>=1",
     ],
     extras_require={
+        "worker": [
+            "openai>=1",
+        ],
         "dev": [
+            "httpx",
+            "httpx2",
+            "openai>=1",
             "pytest",
             "responses",
             "pytest-cov",

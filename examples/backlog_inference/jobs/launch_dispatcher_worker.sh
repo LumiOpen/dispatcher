@@ -144,7 +144,7 @@ else
   echo "Installing dispatcher package from $DISPATCHER_PKG (lock: $INSTALL_LOCK)..."
   (
     flock -x -w 300 9 || { echo "[ERROR] Failed to acquire install lock"; exit 1; }
-    run_sing_python -m pip install --user -e "$DISPATCHER_PKG"
+    run_sing_python -m pip install --user -e "$DISPATCHER_PKG[worker]"
   ) 9>"$INSTALL_LOCK"
   echo "Dispatcher install complete."
   DISPATCHER_PYTHONPATH_EXTRA=""

@@ -46,6 +46,10 @@ jobs:
           python -m pip install dist/*.whl
           python -m pip check
           dispatcher-server --help
+
+          wheel=(dist/*.whl)
+          python -m pip install "${wheel[0]}[worker]"
+          python -m pip check
           dispatcher-task-run --help
 
       - name: Run tests against the installed wheel

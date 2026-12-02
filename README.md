@@ -96,6 +96,14 @@ Or from GitHub (e.g., inside a container):
 pip install --user 'git+https://github.com/LumiOpen/dispatcher.git'
 ```
 
+Install the worker extra when running `dispatcher-task-run`:
+
+```bash
+pip install -e '.[worker]'
+# Or from GitHub:
+pip install --user 'dispatcher[worker] @ git+https://github.com/LumiOpen/dispatcher.git'
+```
+
 ### Running the checks
 
 With the development extra installed, run `python -m pytest -q tests`.
@@ -104,8 +112,9 @@ model responses. It runs on a CPU without a scheduler, model weights, or vLLM.
 
 GitHub Actions checks pull requests, merge groups, and pushes to `master` on
 Python 3.10 and 3.12. Each job checks Bash syntax for the example launchers
-and profiles, builds a wheel from the source distribution, starts both installed
-commands with `--help`, and runs the tests against that wheel.
+and profiles, builds a wheel from the source distribution, starts the server
+from the base install and the task runner with the worker extra, and runs the
+tests against that wheel.
 
 ---
 
