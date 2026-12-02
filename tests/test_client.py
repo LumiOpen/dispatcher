@@ -1,7 +1,8 @@
 import unittest
 import responses
 import requests
-from dispatcher.client import WorkClient
+from unittest.mock import patch
+from dispatcher.client import CONTROLLER_TIMEOUT, WorkClient
 from dispatcher.models import (
     WorkItem, 
     WorkStatus,
@@ -164,6 +165,19 @@ class TestWorkClient(unittest.TestCase):
         resp = self.client.submit_results([item])
         self.assertEqual(resp.status, WorkStatus.SERVER_UNAVAILABLE)
         self.assertEqual(resp.count, 0)
+
+    @patch("dispatcher.client.requests.get", side_effect=requests.Timeout)
+    def test_fetch_timeout_is_bounded_and_reported(self, get):
+        resp = self.client.get_work()
+        self.assertEqual(resp.status, WorkStatus.SERVER_UNAVAILABLE)
+        self.assertEqual(get.call_args.kwargs["timeout"], CONTROLLER_TIMEOUT)
+
+    @patch("dispatcher.client.requests.post", side_effect=requests.Timeout)
+    def test_submit_timeout_is_bounded_and_unconfirmed(self, post):
+        item = WorkItem(work_id=99, content="...", result="...")
+        resp = self.client.submit_results([item])
+        self.assertEqual((resp.status, resp.count), (WorkStatus.SERVER_UNAVAILABLE, 0))
+        self.assertEqual(post.call_args.kwargs["timeout"], CONTROLLER_TIMEOUT)
 
 if __name__ == "__main__":
     unittest.main()
