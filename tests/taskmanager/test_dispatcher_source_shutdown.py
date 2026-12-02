@@ -73,3 +73,70 @@ class TestFetchedWorkShutdown(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 source.get_next_tasks()
         client.release_work.assert_called_once_with([0, 1])
+
+    @patch("dispatcher.taskmanager.tasksource.dispatcher.WorkClient")
+    def test_signal_during_fetch_releases_before_processing_bad_item(self, client_class):
+        client = client_class.return_value
+        client.release_work.return_value = ReleaseWorkResponse(status=WorkStatus.OK, released_count=1)
+        source = DispatcherTaskSource("localhost:9999", DummyTask)
+        handlers = {}
+
+        def delayed_get_work(batch_size):
+            handlers[signal.SIGTERM](signal.SIGTERM, None)
+            return BatchWorkResponse(status=WorkStatus.OK, items=[WorkItem(work_id=4, content="invalid")])
+
+        client.get_work.side_effect = delayed_get_work
+        with patch("dispatcher.taskmanager.cli.signal.signal", side_effect=lambda sig, fn: handlers.setdefault(sig, fn)):
+            _install_signal_handlers(Mock(), TaskManager(), source)
+            with self.assertRaises(SystemExit):
+                source.get_next_tasks()
+        client.release_work.assert_called_once_with([4])
+        client.submit_results.assert_not_called()
+
+    @patch("dispatcher.taskmanager.tasksource.dispatcher.time.monotonic")
+    @patch("dispatcher.taskmanager.tasksource.dispatcher.WorkClient")
+    def test_unavailable_controller_uses_backoff_and_logs_recovery(self, client_class, monotonic):
+        now = [0.0]
+        monotonic.side_effect = lambda: now[0]
+        client = client_class.return_value
+        client.get_work.side_effect = [
+            BatchWorkResponse(status=WorkStatus.SERVER_UNAVAILABLE),
+            BatchWorkResponse(status=WorkStatus.SERVER_UNAVAILABLE),
+            BatchWorkResponse(status=WorkStatus.OK, items=[WorkItem(work_id=7, content='{}')]),
+        ]
+        source = DispatcherTaskSource("localhost:9999", DummyTask)
+        with self.assertLogs(source.logger, level="INFO") as logs:
+            source.get_next_tasks()
+            now[0] = 0.99
+            source.get_next_tasks()
+            self.assertEqual(client.get_work.call_count, 1)
+            now[0] = 1.0
+            source.get_next_tasks()
+            now[0] = 2.99
+            source.get_next_tasks()
+            self.assertEqual(client.get_work.call_count, 2)
+            now[0] = 3.0
+            self.assertEqual(len(source.get_next_tasks()), 1)
+        self.assertIn("retrying in 1 seconds", logs.output[0])
+        self.assertIn("retrying in 2 seconds", logs.output[1])
+        self.assertIn("available again", logs.output[2])
+        self.assertEqual(source.outstanding_work_ids, {7})
+
+    @patch("dispatcher.taskmanager.tasksource.dispatcher.time.monotonic")
+    @patch("dispatcher.taskmanager.tasksource.dispatcher.WorkClient")
+    def test_retry_response_respects_server_delay(self, client_class, monotonic):
+        now = [0.0]
+        monotonic.side_effect = lambda: now[0]
+        client = client_class.return_value
+        client.get_work.side_effect = [
+            BatchWorkResponse(status=WorkStatus.RETRY, retry_in=10),
+            BatchWorkResponse(status=WorkStatus.ALL_WORK_COMPLETE),
+        ]
+        source = DispatcherTaskSource("localhost:9999", DummyTask)
+        source.get_next_tasks()
+        now[0] = 9.99
+        source.get_next_tasks()
+        self.assertEqual(client.get_work.call_count, 1)
+        now[0] = 10.0
+        source.get_next_tasks()
+        self.assertTrue(source.is_exhausted)

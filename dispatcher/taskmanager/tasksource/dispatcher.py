@@ -1,5 +1,6 @@
 import json
 import logging
+import time
 from typing import List
 
 from dispatcher.client import WorkClient
@@ -41,18 +42,42 @@ class DispatcherTaskSource(TaskSource):
         self.fetch_in_progress = False
         self.deferred_signal = None
         self.shutdown_handler = None
+        self._next_fetch_at = 0.0
+        self._unavailable_retry_delay = 1
+
+    def _controller_unavailable(self):
+        delay = self._unavailable_retry_delay
+        self._next_fetch_at = time.monotonic() + delay
+        self._unavailable_retry_delay = min(delay * 2, 30)
+        self.logger.warning("Dispatcher %s unavailable; retrying in %s seconds", self.dispatcher_server, delay)
     
     def get_next_tasks(self) -> List[Task]:
         """Get up to batch_size tasks from the Dispatcher server."""
-        if self._is_exhausted:
+        if self._is_exhausted or time.monotonic() < self._next_fetch_at:
             return []
         
-        self.fetch_in_progress = True
         try:
-            resp = self.client.get_work(batch_size=self.batch_size)
+            self.fetch_in_progress = True
+            try:
+                resp = self.client.get_work(batch_size=self.batch_size)
+                # Record ownership before a deferred signal can run cleanup.
+                if resp.status == WorkStatus.OK:
+                    self.outstanding_work_ids.update(item.work_id for item in resp.items)
+            finally:
+                self.fetch_in_progress = False
+                if self.deferred_signal is not None:
+                    self.shutdown_handler(self.deferred_signal, None)
+
+            if resp.status == WorkStatus.SERVER_UNAVAILABLE:
+                self._controller_unavailable()
+                return []
+
+            if self._unavailable_retry_delay > 1:
+                self.logger.info("Dispatcher %s is available again", self.dispatcher_server)
+                self._unavailable_retry_delay = 1
+            self._next_fetch_at = 0.0
             
             if resp.status == WorkStatus.OK and resp.items:
-                self.outstanding_work_ids.update(item.work_id for item in resp.items)
                 tasks = []
                 
                 for work_item in resp.items:
@@ -88,6 +113,8 @@ class DispatcherTaskSource(TaskSource):
             elif resp.status == WorkStatus.ALL_WORK_COMPLETE:
                 self.logger.info("Dispatcher reports all work is complete")
                 self._is_exhausted = True
+            elif resp.status == WorkStatus.RETRY:
+                self._next_fetch_at = time.monotonic() + max(resp.retry_in or 1, 1)
                 
             # RETRY status means no work available right now, but maybe later
             
@@ -95,11 +122,8 @@ class DispatcherTaskSource(TaskSource):
             
         except Exception as e:
             self.logger.exception(f"Error getting work from Dispatcher: {e}")
+            self._controller_unavailable()
             return []
-        finally:
-            self.fetch_in_progress = False
-            if self.deferred_signal is not None:
-                self.shutdown_handler(self.deferred_signal, None)
     
     def save_task_result(self, task: Task) -> None:
         """Save task result back to the Dispatcher server."""
