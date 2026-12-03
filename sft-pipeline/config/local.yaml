@@ -1,0 +1,150 @@
+# SFT Pipeline — end to end with a local model (vLLM in-process)
+#
+# The teacher runs inside the pipeline process through vLLM's offline engine
+# (inference_mode: vllm_offline) on the local GPU(s). Nothing else needs to be
+# running. Annotation and the LLM judge need a model server, so they are off:
+# Stage 4 samples on Stage 3's heuristic domain/difficulty labels, and Stage 6
+# runs only the rule-based and code-execution filters. See openai_api.yaml to
+# add them.
+#
+#   pip install -e ".[gpu]"           # vLLM (on ROCm, use a ROCm vLLM build)
+#   export SFT_DATA_DIR=$PWD/data
+#   sft-pipeline run --config config/local.yaml
+#
+global:
+  run_id: "local_run_001"
+  base_path: "${SFT_DATA_DIR}/runs/{run_id}"
+  checkpoint_db: "{base_path}/checkpoints.duckdb"
+  log_level: "INFO"
+  device: "cuda"        # "rocm" on AMD GPUs, "cpu" works for the starter run (slower)
+  seed: 42
+
+# ---------------------------------------------------------------------------
+# Stage 1 — collect prompts (no model calls)
+# max_examples keeps this a small starter run; remove it to collect everything.
+# ---------------------------------------------------------------------------
+stage1_collect:
+  enabled: true
+  datasets:
+    - source: "hf_dataset"
+      hf_repo_id: "openai/gsm8k"
+      hf_split: "train"
+      hf_config: "main"
+      prompt_field: "question"
+      domain_hint: "math"
+      max_examples: 300
+    - source: "hf_dataset"
+      hf_repo_id: "openai/openai_humaneval"
+      hf_split: "test"
+      prompt_field: "prompt"
+      domain_hint: "code"
+      max_examples: 300
+    - source: "hf_dataset"
+      hf_repo_id: "allenai/ai2_arc"
+      hf_split: "train"
+      hf_config: "ARC-Challenge"
+      prompt_field: "question"
+      domain_hint: "science"
+      max_examples: 300
+  output_dir: "{base_path}/stage1"
+
+stage2_generate:
+  enabled: false        # synthesizes prompts from your own corpora (see README)
+  output_dir: "{base_path}/stage2"
+
+decontaminate:
+  enabled: false        # add `evals:` to scrub against benchmarks (see hero.yaml)
+
+# ---------------------------------------------------------------------------
+# Stage 3 — embed and cluster (no model calls), then annotate (off: heuristic labels)
+# faiss_nlist / n_clusters are sized for the starter run; scale them with the data.
+# ---------------------------------------------------------------------------
+stage3_cluster:
+  enabled: true
+  embedding_model: "BAAI/bge-m3"
+  faiss_nlist: 16
+  clustering_algorithm: "kmeans"
+  n_clusters: 20
+  embeddings_dir: "{base_path}/stage3/embeddings"
+  faiss_index_path: "{base_path}/stage3/faiss.index"
+  output_dir: "{base_path}/stage3"
+
+# ---------------------------------------------------------------------------
+# Stage 4 — sample by domain and difficulty quotas (no model calls)
+# ---------------------------------------------------------------------------
+stage4_sample:
+  enabled: true
+  total_prompts: 300
+  # Quotas must match the labels Stage 3 produces. Cells with too few prompts
+  # are logged as QUOTA MISS and filled with what is available.
+  domain_quotas:
+    math: 0.10
+    code: 0.25
+    science: 0.25
+    knowledge: 0.25
+    writing: 0.10
+    reasoning: 0.05
+  difficulty_quotas:
+    default:
+      easy: 0.60
+      medium: 0.30
+      hard: 0.10
+  output_dir: "{base_path}/stage4"
+
+# ---------------------------------------------------------------------------
+# Stage 5 — teacher responses from vLLM in this process
+# ---------------------------------------------------------------------------
+stage5_inference:
+  enabled: true
+  inference_mode: "vllm_offline"
+  model: "Qwen/Qwen3-8B"
+  n_replicas: 1                 # >1 runs one vLLM engine per Ray actor
+  vllm_engine:
+    tensor_parallel_size: 1     # GPUs per engine
+    gpu_memory_utilization: 0.90
+    max_model_len: 16384
+    dtype: "bfloat16"
+  generation:
+    temperature: 0.7
+    top_p: 0.95
+    max_tokens: 8192
+    n_candidates: 1
+  delimiters:                   # where the reasoning trace ends in the response
+    think_start: "<think>"
+    think_end: "</think>"
+  batch_size: 64
+  checkpoint_every: 200
+  output_dir: "{base_path}/stage5"
+
+# ---------------------------------------------------------------------------
+# Stage 6 — quality filters (LLM judge off: it needs a model server)
+# Code answers run in Docker: pre-pull python:3.12-slim on the filtering node.
+# ---------------------------------------------------------------------------
+stage6_filter:
+  enabled: true
+  parse_responses: true
+  structural:
+    min_response_tokens: 20
+    max_response_tokens: 8000
+    max_repetition_ngram: 5
+    max_repetition_count: 40
+  heuristic:
+    min_info_density: 0.20
+    flag_self_contradiction: false
+  code:
+    enabled: true
+    sandbox: "docker"
+    timeout_seconds: 3
+    domains: ["code"]
+  llm_judge:
+    enabled: false
+  output_dir: "{base_path}/stage6"
+  report_path: "{base_path}/stage6/filter_report.json"
+
+# ---------------------------------------------------------------------------
+# Export
+# ---------------------------------------------------------------------------
+export:
+  enabled: true
+  final_jsonl_path: "{base_path}/final/dataset.jsonl"
+  push_to_hub: false

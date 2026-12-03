@@ -91,6 +91,11 @@ translation variants, and prompt/ground-truth translation. To add a new task,
 subclass `GeneratorTask` and use `self.build_result(...)` for the return
 value — see [Tasks](#tasks) below.
 
+`tasks/sft_pipeline_tasks.py` holds the tasks for the SFT pipeline's file
+hand-off (`TeacherTask`, `AnnotationTask`, `JudgeTask`). They return only
+`{prompt_id, response, finish_reason}` instead of the standard result
+contract; see [sft-pipeline/docs/handoff.md](../../sft-pipeline/docs/handoff.md).
+
 ### 4. Submit workers
 
 Mix one non-preemptible batch with as many backlog jobs as you want:
@@ -123,7 +128,8 @@ examples/backlog_inference/
     ├── inference_task_think.py
     ├── prompt_translation_task.py
     ├── reasoning_translation_task.py
-    └── reasoning_translation_split_traces_task.py
+    ├── reasoning_translation_split_traces_task.py
+    └── sft_pipeline_tasks.py       # SFT pipeline hand-off (teacher / annotation / judge)
 ```
 
 ### Tasks

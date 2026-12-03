@@ -1,0 +1,155 @@
+# SFT Pipeline — end to end with every bulk model call answered by dispatcher
+#
+# Stages 3 (annotation), 5 (teacher) and 6 (LLM judge) write their requests
+# to a file instead of calling a model server. `sft-pipeline run` stops
+# (exit status 2) at each of them until the answers are imported; re-running
+# `run` then picks up where it stopped. See docs/handoff.md for the formats
+# and the dispatcher server/worker configs.
+#
+#   export SFT_DATA_DIR=/path/to/data
+#   sft-pipeline run --config config/dispatcher.yaml        # Stage 1 -> clustering, pauses
+#
+#   # for STAGE in stage3_cluster, then stage5_inference, then stage6_filter:
+#   sft-pipeline run-stage $STAGE --config config/dispatcher.yaml --dump-requests  req.jsonl
+#   #   ... dispatcher answers req.jsonl -> out.jsonl
+#   #       (AnnotationTask / TeacherTask / JudgeTask) ...
+#   sft-pipeline run-stage $STAGE --config config/dispatcher.yaml --import-responses out.jsonl
+#   #   repeat dump/import until the import reports the stage complete, then:
+#   sft-pipeline run --config config/dispatcher.yaml        # continues to the next pause
+#
+# Stage 2 makes several dependent calls per chunk and has no hand-off; it is
+# disabled here. Enable it with an HTTP endpoint (see README) if needed.
+
+global:
+  run_id: "dispatcher_run_001"
+  base_path: "${SFT_DATA_DIR}/runs/{run_id}"
+  checkpoint_db: "{base_path}/checkpoints.duckdb"
+  log_level: "INFO"
+  device: "rocm"        # Stage 3 embeddings; "cuda" or "cpu" also work
+  seed: 42
+
+# ---------------------------------------------------------------------------
+# Stage 1 — collect prompts (no model calls)
+# max_examples keeps this a small starter run; remove it to collect everything.
+# ---------------------------------------------------------------------------
+stage1_collect:
+  enabled: true
+  datasets:
+    - source: "hf_dataset"
+      hf_repo_id: "openai/gsm8k"
+      hf_split: "train"
+      hf_config: "main"
+      prompt_field: "question"
+      domain_hint: "math"
+      max_examples: 300
+    - source: "hf_dataset"
+      hf_repo_id: "openai/openai_humaneval"
+      hf_split: "test"
+      prompt_field: "prompt"
+      domain_hint: "code"
+      max_examples: 300
+    - source: "hf_dataset"
+      hf_repo_id: "allenai/ai2_arc"
+      hf_split: "train"
+      hf_config: "ARC-Challenge"
+      prompt_field: "question"
+      domain_hint: "science"
+      max_examples: 300
+  output_dir: "{base_path}/stage1"
+
+stage2_generate:
+  enabled: false        # synthesizes prompts from your own corpora (see README)
+  output_dir: "{base_path}/stage2"
+
+decontaminate:
+  enabled: false        # add `evals:` to scrub against benchmarks (see hero.yaml)
+
+# ---------------------------------------------------------------------------
+# Stage 3 — embed and cluster (no model calls), then annotate on dispatcher (AnnotationTask)
+# faiss_nlist / n_clusters are sized for the starter run; scale them with the data.
+# ---------------------------------------------------------------------------
+stage3_cluster:
+  enabled: true
+  embedding_model: "BAAI/bge-m3"
+  faiss_nlist: 16
+  clustering_algorithm: "kmeans"
+  n_clusters: 20
+  annotation_backend: "handoff"   # pause after clustering until annotations are imported
+  embeddings_dir: "{base_path}/stage3/embeddings"
+  faiss_index_path: "{base_path}/stage3/faiss.index"
+  output_dir: "{base_path}/stage3"
+
+# ---------------------------------------------------------------------------
+# Stage 4 — sample by domain and difficulty quotas (no model calls)
+# ---------------------------------------------------------------------------
+stage4_sample:
+  enabled: true
+  total_prompts: 300
+  # Quotas must match the labels Stage 3 produces. Cells with too few prompts
+  # are logged as QUOTA MISS and filled with what is available.
+  domain_quotas:
+    math: 0.10
+    code: 0.25
+    science: 0.25
+    knowledge: 0.25
+    writing: 0.10
+    reasoning: 0.05
+  difficulty_quotas:
+    default:
+      easy: 0.60
+      medium: 0.30
+      hard: 0.10
+  output_dir: "{base_path}/stage4"
+
+# ---------------------------------------------------------------------------
+# Stage 5 — teacher responses on dispatcher (TeacherTask)
+# ---------------------------------------------------------------------------
+stage5_inference:
+  enabled: true
+  inference_mode: "handoff"
+  # Recorded as teacher_model on every record: set it to what the workers serve.
+  model: "google/gemma-4-31B-it"
+  # Where the reasoning trace ends in the raw response. These are Gemma 4's
+  # thinking delimiters; use "<think>" / "</think>" for Qwen-style models.
+  delimiters:
+    think_start: "<|channel>thought"
+    think_end: "<channel|>"
+  checkpoint_every: 5000
+  output_dir: "{base_path}/stage5"
+
+# ---------------------------------------------------------------------------
+# Stage 6 — filter; the sampled LLM-judge calls go to dispatcher (JudgeTask)
+# ---------------------------------------------------------------------------
+stage6_filter:
+  enabled: true
+  parse_responses: true
+  structural:
+    min_response_tokens: 20
+    max_response_tokens: 8000
+    max_repetition_ngram: 5
+    max_repetition_count: 40
+  heuristic:
+    min_info_density: 0.20
+    flag_self_contradiction: false
+  code:
+    enabled: true
+    sandbox: "docker"
+    timeout_seconds: 3
+    domains: ["code"]
+  llm_judge:
+    enabled: true
+    backend: "handoff"    # pause until the sampled verdicts are imported
+    model: "Qwen/Qwen2.5-7B-Instruct"   # recorded with each verdict
+    score_threshold: 6.0
+    sample_rate: 0.10
+    on_error: "raise"     # unparseable verdicts stay pending; "pass" keeps the record
+  output_dir: "{base_path}/stage6"
+  report_path: "{base_path}/stage6/filter_report.json"
+
+# ---------------------------------------------------------------------------
+# Export
+# ---------------------------------------------------------------------------
+export:
+  enabled: true
+  final_jsonl_path: "{base_path}/final/dataset.jsonl"
+  push_to_hub: false
