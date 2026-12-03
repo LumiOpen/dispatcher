@@ -48,7 +48,7 @@ Every record in the final dataset looks like this:
 |---|---|---|---|
 | 1 | `stage1_collect` | Collects prompts from Hugging Face datasets or local JSONL and removes exact duplicates | — |
 | 2 | `stage2_generate` | Generates new prompts from your own text corpora and checks that each can be answered on its own (optional) | generator |
-| — | `decontaminate` | Removes prompts that overlap the evaluation benchmarks you list (optional) | — |
+| 2.5 | `decontaminate` | Removes prompts that overlap the evaluation benchmarks you list (optional) | — |
 | 3 | `stage3_cluster` | Embeds and clusters prompts and labels domain and difficulty; optionally an LLM annotates each prompt | annotator (optional) |
 | 4 | `stage4_sample` | Samples a balanced subset using domain and difficulty quotas | — |
 | 5 | `stage5_inference` | The teacher model answers every sampled prompt, with a reasoning trace | teacher |
@@ -321,7 +321,7 @@ stage2_generate:
   grounding_enabled: true
 ```
 
-### Decontamination (optional)
+### Stage 2.5 — decontaminate (optional)
 
 Removes every prompt that shares a 13-word span with an evaluation benchmark
 listed under `decontaminate.evals`, so the dataset does not train on test
