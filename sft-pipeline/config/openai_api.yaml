@@ -1,0 +1,160 @@
+# SFT Pipeline — end to end against an OpenAI-compatible API
+#
+# Every model call goes over HTTP to an OpenAI-compatible endpoint: a vLLM or
+# SGLang server you started (see vllm/serve.sh), or a hosted API. The pipeline
+# itself needs no GPU except for Stage 3 embeddings.
+#
+#   vllm serve Qwen/Qwen3-8B --port 8000          # or any compatible server
+#   export SFT_DATA_DIR=$PWD/data
+#   sft-pipeline run --config config/openai_api.yaml
+#
+# All three model roles point at the same server here. Give each its own
+# endpoint and model to use a large teacher with a small annotator/judge.
+# For a hosted API, set the endpoint and the key, e.g. api_key: "${OPENAI_API_KEY}"
+# (${VAR} is read from the environment when the config loads).
+#
+global:
+  run_id: "openai_api_run_001"
+  base_path: "${SFT_DATA_DIR}/runs/{run_id}"
+  checkpoint_db: "{base_path}/checkpoints.duckdb"
+  log_level: "INFO"
+  device: "cuda"        # "rocm" on AMD GPUs, "cpu" works for the starter run (slower)
+  seed: 42
+
+# ---------------------------------------------------------------------------
+# Stage 1 — collect prompts (no model calls)
+# max_examples keeps this a small starter run; remove it to collect everything.
+# ---------------------------------------------------------------------------
+stage1_collect:
+  enabled: true
+  datasets:
+    - source: "hf_dataset"
+      hf_repo_id: "openai/gsm8k"
+      hf_split: "train"
+      hf_config: "main"
+      prompt_field: "question"
+      domain_hint: "math"
+      max_examples: 300
+    - source: "hf_dataset"
+      hf_repo_id: "openai/openai_humaneval"
+      hf_split: "test"
+      prompt_field: "prompt"
+      domain_hint: "code"
+      max_examples: 300
+    - source: "hf_dataset"
+      hf_repo_id: "allenai/ai2_arc"
+      hf_split: "train"
+      hf_config: "ARC-Challenge"
+      prompt_field: "question"
+      domain_hint: "science"
+      max_examples: 300
+  output_dir: "{base_path}/stage1"
+
+stage2_generate:
+  enabled: false        # synthesizes prompts from your own corpora (see README)
+  output_dir: "{base_path}/stage2"
+
+decontaminate:
+  enabled: false        # add `evals:` to scrub against benchmarks (see hero.yaml)
+
+# ---------------------------------------------------------------------------
+# Stage 3 — embed and cluster (no model calls), then annotate over HTTP
+# faiss_nlist / n_clusters are sized for the starter run; scale them with the data.
+# ---------------------------------------------------------------------------
+stage3_cluster:
+  enabled: true
+  embedding_model: "BAAI/bge-m3"
+  faiss_nlist: 16
+  clustering_algorithm: "kmeans"
+  n_clusters: 20
+  annotation_enabled: true
+  annotation_model: "Qwen/Qwen3-8B"
+  annotation_api_base: "http://localhost:8000/v1"
+  annotation_api_key: "EMPTY"
+  annotation_concurrency: 64
+  embeddings_dir: "{base_path}/stage3/embeddings"
+  faiss_index_path: "{base_path}/stage3/faiss.index"
+  output_dir: "{base_path}/stage3"
+
+# ---------------------------------------------------------------------------
+# Stage 4 — sample by domain and difficulty quotas (no model calls)
+# ---------------------------------------------------------------------------
+stage4_sample:
+  enabled: true
+  total_prompts: 300
+  # Quotas must match the labels Stage 3 produces. Cells with too few prompts
+  # are logged as QUOTA MISS and filled with what is available.
+  domain_quotas:
+    math: 0.10
+    code: 0.25
+    science: 0.25
+    knowledge: 0.25
+    writing: 0.10
+    reasoning: 0.05
+  difficulty_quotas:
+    default:
+      easy: 0.60
+      medium: 0.30
+      hard: 0.10
+  output_dir: "{base_path}/stage4"
+
+# ---------------------------------------------------------------------------
+# Stage 5 — teacher responses over HTTP
+# ---------------------------------------------------------------------------
+stage5_inference:
+  enabled: true
+  inference_mode: "openai_api"
+  model: "Qwen/Qwen3-8B"
+  api_base: "http://localhost:8000/v1"
+  api_key: "EMPTY"
+  concurrency: 64               # requests in flight; ~64 per vLLM replica
+  request_timeout: 600.0
+  generation:
+    temperature: 0.7
+    top_p: 0.95
+    max_tokens: 8192
+    n_candidates: 1
+  delimiters:
+    think_start: "<think>"
+    think_end: "</think>"
+  checkpoint_every: 200
+  output_dir: "{base_path}/stage5"
+
+# ---------------------------------------------------------------------------
+# Stage 6 — quality filters; a sample is scored by an LLM judge over HTTP
+# Code answers run in Docker: pre-pull python:3.12-slim on the filtering node.
+# ---------------------------------------------------------------------------
+stage6_filter:
+  enabled: true
+  parse_responses: true
+  structural:
+    min_response_tokens: 20
+    max_response_tokens: 8000
+    max_repetition_ngram: 5
+    max_repetition_count: 40
+  heuristic:
+    min_info_density: 0.20
+    flag_self_contradiction: false
+  code:
+    enabled: true
+    sandbox: "docker"
+    timeout_seconds: 3
+    domains: ["code"]
+  llm_judge:
+    enabled: true
+    backend: "http"
+    model_endpoint: "http://localhost:8000/v1"
+    model: "Qwen/Qwen3-8B"
+    api_key: "EMPTY"
+    score_threshold: 6.0
+    sample_rate: 0.10
+  output_dir: "{base_path}/stage6"
+  report_path: "{base_path}/stage6/filter_report.json"
+
+# ---------------------------------------------------------------------------
+# Export
+# ---------------------------------------------------------------------------
+export:
+  enabled: true
+  final_jsonl_path: "{base_path}/final/dataset.jsonl"
+  push_to_hub: false
