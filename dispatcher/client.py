@@ -10,6 +10,10 @@ from dispatcher.models import (
     ReleaseWorkResponse,
 )
 
+# Bound stalled controller connections/reads so SIGTERM cleanup has time within
+# the default 30-second Kubernetes termination grace period.
+CONTROLLER_TIMEOUT = 5
+
 class WorkClient:
     def __init__(self, server_url: str):
         if not (server_url.startswith("http://") or server_url.startswith("https://")):
@@ -28,8 +32,8 @@ class WorkClient:
         params = {"batch_size": batch_size}
 
         try:
-            resp = requests.get(url, params=params)
-        except requests.ConnectionError:
+            resp = requests.get(url, params=params, timeout=CONTROLLER_TIMEOUT)
+        except (requests.ConnectionError, requests.Timeout):
             # Return a "server unavailable" response
             return BatchWorkResponse(status=WorkStatus.SERVER_UNAVAILABLE, items=[])
 
@@ -53,8 +57,8 @@ class WorkClient:
         submission = BatchResultSubmission(items=items)
 
         try:
-            resp = requests.post(url, json=submission.dict())
-        except requests.ConnectionError:
+            resp = requests.post(url, json=submission.dict(), timeout=CONTROLLER_TIMEOUT)
+        except (requests.ConnectionError, requests.Timeout):
             return BatchResultResponse(status=WorkStatus.SERVER_UNAVAILABLE, count=0)
 
         resp.raise_for_status()
@@ -70,7 +74,7 @@ class WorkClient:
         body = ReleaseWorkRequest(work_ids=work_ids)
 
         try:
-            resp = requests.post(url, json=body.dict(), timeout=5)
+            resp = requests.post(url, json=body.dict(), timeout=CONTROLLER_TIMEOUT)
         except (requests.ConnectionError, requests.Timeout):
             return ReleaseWorkResponse(status=WorkStatus.SERVER_UNAVAILABLE, released_count=0)
 

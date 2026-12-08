@@ -1,5 +1,6 @@
 import json
 import logging
+import time
 from typing import List
 
 from dispatcher.client import WorkClient
@@ -36,14 +37,45 @@ class DispatcherTaskSource(TaskSource):
             raise
         
         self._is_exhausted = False
+        # Includes fetched items that have not reached TaskManager.active_tasks.
+        self.outstanding_work_ids = set()
+        self.fetch_in_progress = False
+        self.deferred_signal = None
+        self.shutdown_handler = None
+        self._next_fetch_at = 0.0
+        self._unavailable_retry_delay = 1
+
+    def _controller_unavailable(self):
+        delay = self._unavailable_retry_delay
+        self._next_fetch_at = time.monotonic() + delay
+        self._unavailable_retry_delay = min(delay * 2, 30)
+        self.logger.warning("Dispatcher %s unavailable; retrying in %s seconds", self.dispatcher_server, delay)
     
     def get_next_tasks(self) -> List[Task]:
         """Get up to batch_size tasks from the Dispatcher server."""
-        if self._is_exhausted:
+        if self._is_exhausted or time.monotonic() < self._next_fetch_at:
             return []
         
         try:
-            resp = self.client.get_work(batch_size=self.batch_size)
+            self.fetch_in_progress = True
+            try:
+                resp = self.client.get_work(batch_size=self.batch_size)
+                # Record ownership before a deferred signal can run cleanup.
+                if resp.status == WorkStatus.OK:
+                    self.outstanding_work_ids.update(item.work_id for item in resp.items)
+            finally:
+                self.fetch_in_progress = False
+                if self.deferred_signal is not None:
+                    self.shutdown_handler(self.deferred_signal, None)
+
+            if resp.status == WorkStatus.SERVER_UNAVAILABLE:
+                self._controller_unavailable()
+                return []
+
+            if self._unavailable_retry_delay > 1:
+                self.logger.info("Dispatcher %s is available again", self.dispatcher_server)
+                self._unavailable_retry_delay = 1
+            self._next_fetch_at = 0.0
             
             if resp.status == WorkStatus.OK and resp.items:
                 tasks = []
@@ -57,7 +89,9 @@ class DispatcherTaskSource(TaskSource):
                             self.logger.error(f"Error parsing JSON for work item {work_item.work_id}: {e}")
                             # Return an error to the dispatcher
                             work_item.set_result(json.dumps({"error": f"Failed to parse JSON: {e}"}))
-                            self.client.submit_results([work_item])
+                            submitted = self.client.submit_results([work_item])
+                            if submitted.status == WorkStatus.OK and submitted.count == 1:
+                                self.outstanding_work_ids.discard(work_item.work_id)
                             continue
                         
                         # Create a task with the data and work_item as context
@@ -68,7 +102,9 @@ class DispatcherTaskSource(TaskSource):
                         self.logger.exception(f"Error creating task for work item {work_item.work_id}: {e}")
                         # Return an error to the dispatcher
                         work_item.set_result(json.dumps({"error": f"Failed to create task: {str(e)}"}))
-                        self.client.submit_results([work_item])
+                        submitted = self.client.submit_results([work_item])
+                        if submitted.status == WorkStatus.OK and submitted.count == 1:
+                            self.outstanding_work_ids.discard(work_item.work_id)
                 
                 if tasks:
                     self.logger.debug(f"Created {len(tasks)} new tasks from Dispatcher")
@@ -77,6 +113,8 @@ class DispatcherTaskSource(TaskSource):
             elif resp.status == WorkStatus.ALL_WORK_COMPLETE:
                 self.logger.info("Dispatcher reports all work is complete")
                 self._is_exhausted = True
+            elif resp.status == WorkStatus.RETRY:
+                self._next_fetch_at = time.monotonic() + max(resp.retry_in or 1, 1)
                 
             # RETRY status means no work available right now, but maybe later
             
@@ -84,6 +122,7 @@ class DispatcherTaskSource(TaskSource):
             
         except Exception as e:
             self.logger.exception(f"Error getting work from Dispatcher: {e}")
+            self._controller_unavailable()
             return []
     
     def save_task_result(self, task: Task) -> None:
@@ -107,14 +146,19 @@ class DispatcherTaskSource(TaskSource):
                         resp.released_count,
                     )
                 else:
+                    self.outstanding_work_ids.discard(work_item.work_id)
                     self.logger.debug(f"Released work item {work_item.work_id} for retry: {task.retry_reason}")
                 return
 
             work_item.set_result(json.dumps(result, ensure_ascii=False))
             
             # Submit back to the dispatcher
-            self.client.submit_results([work_item])
-            self.logger.debug(f"Submitted result for work item {work_item.work_id} back to Dispatcher")
+            resp = self.client.submit_results([work_item])
+            if resp.status == WorkStatus.OK and resp.count == 1:
+                self.outstanding_work_ids.discard(work_item.work_id)
+                self.logger.debug(f"Submitted result for work item {work_item.work_id} back to Dispatcher")
+            else:
+                self.logger.warning("Result for work item %s was not confirmed; it remains pending for timeout recovery", work_item.work_id)
             
         except Exception as e:
             self.logger.exception(f"Error saving task result: {e}")
