@@ -431,11 +431,15 @@ dispatcher-server --infile INPUT --outfile OUTPUT [options]
 - `RETRY` — all input consumed but some items still in-flight; poll again in `retry_in` seconds
 - `ALL_WORK_COMPLETE` — everything done; workers should exit
 
+`POST /results` returns HTTP 422 and rejects the whole batch if any item's `result` is missing, is null, or contains an embedded line break. A single trailing LF or CRLF is accepted, as are escaped newlines inside a JSON result. `WorkClient.submit_results` raises `HTTPError` on a 422. A `dispatcher-task-run` worker logs the error and the rejected work can be reissued after its work timeout.
+
 ### Checkpoint and resume
 
 The dispatcher server writes a checkpoint file (default: `output.jsonl.checkpoint`) to make resume faster. It records the last written work id and the input and output byte offsets. On restart, the server seeks to those positions and scans later output lines and their matching input lines. Without a checkpoint, it must scan both files from the start; this uses bounded memory but can take time and generate substantial I/O for large jobs.
 
-A checkpoint can lag behind the output when results are written after the last checkpoint. The server scans forward from the saved positions to find those results. After a node crash, a checkpoint can instead point past the surviving output because the checkpoint was synced to disk while output was only flushed. If its output offset is beyond the file's end, the server warns, ignores the checkpoint for that restart, and scans both files from the start. A wrong offset that still lies inside the output file will not trigger this check. In-flight items that were never submitted are reissued.
+A checkpoint can lag behind the output when results are written after the last checkpoint. The server scans forward from the saved positions to find those results. After a node crash, a checkpoint can point past the surviving output because the checkpoint is synced to disk while output is only flushed. At every startup, the server checks the offset against the output file size. If the offset is beyond the end of the file, or the checkpoint contains invalid JSON or a JSON value other than an object, the server warns, scans both files from the start, and replaces the checkpoint after a successful scan. This size check can only detect offsets beyond the end of the output. In-flight items that were never submitted are reissued.
+
+If recovery finds output rows with no matching input rows, or the checkpoint's input offset is past the end of the input, the server fails startup and preserves the output. Check that you passed the input and output paths from the same run.
 
 To regenerate output from scratch for the same input, pass a new `--outfile`, or delete both the output file and its checkpoint. A new `--outfile` gets a fresh checkpoint path by default. If you set `--checkpoint` explicitly, use a fresh checkpoint path too.
 
