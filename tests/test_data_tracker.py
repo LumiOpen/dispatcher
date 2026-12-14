@@ -3,6 +3,7 @@ import time
 import json
 import tempfile
 import unittest
+from unittest.mock import patch
 from dispatcher.data_tracker import DataTracker, LockStats
 
 # Use short timeouts for testing.
@@ -292,6 +293,46 @@ class TestDataTracker(unittest.TestCase):
             cp = json.load(f)
         self.assertEqual(cp.get("last_processed_work_id"), 2)
         dt.close()
+
+    def test_checkpoint_syncs_output_before_publishing(self):
+        dt = DataTracker(self.infile.name, self.outfile.name, self.checkpoint)
+        with dt.infile, dt.outfile:
+            dt.outfile.write(b"result_0\n")
+            output_fd = dt.outfile.fileno()
+            synced_files = []
+            fsync = os.fsync
+
+            def record_sync(fd):
+                self.assertFalse(os.path.exists(self.checkpoint))
+                synced_files.append(os.fstat(fd).st_ino)
+                if fd == output_fd:
+                    self.assertEqual(os.fstat(fd).st_size, len(b"result_0\n"))
+                fsync(fd)
+
+            with patch("dispatcher.data_tracker.os.fsync", side_effect=record_sync):
+                dt._write_checkpoint()
+
+            self.assertEqual(synced_files, [
+                os.fstat(output_fd).st_ino,
+                os.stat(self.checkpoint).st_ino,
+            ])
+
+    def test_output_sync_failure_preserves_previous_checkpoint(self):
+        dt = DataTracker(self.infile.name, self.outfile.name, self.checkpoint)
+        with dt.infile, dt.outfile:
+            dt._write_checkpoint()
+            with open(self.checkpoint, "rb") as f:
+                previous = f.read()
+            work_id, _ = dt.get_work_batch(1)[0]
+            dt.complete_work_batch([(work_id, "result_0")])
+
+            with patch("dispatcher.data_tracker.os.fsync", side_effect=OSError("sync failed")) as sync:
+                with self.assertRaisesRegex(OSError, "sync failed"):
+                    dt._write_checkpoint()
+
+            sync.assert_called_once_with(dt.outfile.fileno())
+            with open(self.checkpoint, "rb") as f:
+                self.assertEqual(f.read(), previous)
 
     def test_load_from_checkpoint(self):
         # Process 2 rows and write a checkpoint.

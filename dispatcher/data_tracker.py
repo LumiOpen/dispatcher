@@ -423,6 +423,10 @@ class DataTracker:
 
 
     def _write_checkpoint(self):
+        # Persist the output before publishing a checkpoint that references it.
+        self.outfile.flush()
+        os.fsync(self.outfile.fileno())
+
         cp = {
             "last_processed_work_id": self.last_processed_work_id,
             "input_offset": self.input_offset,
