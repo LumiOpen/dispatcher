@@ -10,8 +10,9 @@ from dispatcher.models import (
     ReleaseWorkResponse,
 )
 
-# Bound stalled controller connections/reads so SIGTERM cleanup has time within
-# the default 30-second Kubernetes termination grace period.
+# A slow fetch can still issue work after the worker stops waiting. Allow more
+# time to receive its IDs, while leaving time for a separate release on SIGTERM.
+FETCH_TIMEOUT = (2, 12)
 CONTROLLER_TIMEOUT = 5
 
 class WorkClient:
@@ -32,7 +33,7 @@ class WorkClient:
         params = {"batch_size": batch_size}
 
         try:
-            resp = requests.get(url, params=params, timeout=CONTROLLER_TIMEOUT)
+            resp = requests.get(url, params=params, timeout=FETCH_TIMEOUT)
         except (requests.ConnectionError, requests.Timeout):
             # Return a "server unavailable" response
             return BatchWorkResponse(status=WorkStatus.SERVER_UNAVAILABLE, items=[])

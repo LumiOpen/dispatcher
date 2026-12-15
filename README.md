@@ -428,7 +428,7 @@ dispatcher-server --infile INPUT --outfile OUTPUT [options]
 
 `GET /work` returns one of three statuses:
 - `OK` — items included in response; process them and call `POST /results`
-- `RETRY` — all input consumed but some items still in-flight; poll again in `retry_in` seconds
+- `RETRY` — all input has been issued and some items are still in flight. `retry_in` is a polling hint. The task runner polls after one second to pick up released work and see completion promptly.
 - `ALL_WORK_COMPLETE` — everything done; workers should exit
 
 ### Checkpoint and resume
@@ -481,7 +481,8 @@ while True:
         break
 
     elif resp.status == WorkStatus.RETRY:
-        time.sleep(resp.retry_in)
+        # Poll promptly for released work and completion.
+        time.sleep(1)
         continue
 
     elif resp.status == WorkStatus.SERVER_UNAVAILABLE:

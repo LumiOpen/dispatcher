@@ -24,12 +24,18 @@ dt = None            # Global DataTracker
 server = None        # Global uvicorn.Server, set in main()
 retry_time = 300     # default wait time
 shutdown_interval = 5
+completion_grace_period = 5
 
 def background_shutdown():
     while True:
         time.sleep(shutdown_interval)
         global dt, server
         if dt is not None and dt.all_work_complete():
+            # Leave the completion response available for workers whose next
+            # poll falls after this shutdown check.
+            time.sleep(completion_grace_period)
+            if not dt.all_work_complete():
+                continue
             logging.info("All work complete. Shutting down server.")
             if server is not None:
                 server.should_exit = True

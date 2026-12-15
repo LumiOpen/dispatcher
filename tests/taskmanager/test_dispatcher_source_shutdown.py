@@ -93,6 +93,27 @@ class TestFetchedWorkShutdown(unittest.TestCase):
         client.release_work.assert_called_once_with([4])
         client.submit_results.assert_not_called()
 
+    @patch("dispatcher.taskmanager.tasksource.dispatcher.WorkClient")
+    def test_signal_during_failed_fetch_still_exits_without_release(self, client_class):
+        # SIGTERM arrives mid-fetch. The worker receives no work IDs and should
+        # exit cleanly without sending a release.
+        client = client_class.return_value
+        source = DispatcherTaskSource("localhost:9999", DummyTask)
+        handlers = {}
+
+        def signal_then_timeout(batch_size):
+            handlers[signal.SIGTERM](signal.SIGTERM, None)
+            return BatchWorkResponse(status=WorkStatus.SERVER_UNAVAILABLE, items=[])
+
+        client.get_work.side_effect = signal_then_timeout
+        with patch("dispatcher.taskmanager.cli.signal.signal", side_effect=lambda sig, fn: handlers.setdefault(sig, fn)):
+            _install_signal_handlers(Mock(), TaskManager(), source)
+            with self.assertRaises(SystemExit) as shutdown:
+                source.get_next_tasks()
+        self.assertEqual(shutdown.exception.code, 0)
+        client.release_work.assert_not_called()
+        self.assertEqual(source.outstanding_work_ids, set())
+
     @patch("dispatcher.taskmanager.tasksource.dispatcher.time.monotonic")
     @patch("dispatcher.taskmanager.tasksource.dispatcher.WorkClient")
     def test_unavailable_controller_uses_backoff_and_logs_recovery(self, client_class, monotonic):
@@ -124,19 +145,20 @@ class TestFetchedWorkShutdown(unittest.TestCase):
 
     @patch("dispatcher.taskmanager.tasksource.dispatcher.time.monotonic")
     @patch("dispatcher.taskmanager.tasksource.dispatcher.WorkClient")
-    def test_retry_response_respects_server_delay(self, client_class, monotonic):
+    def test_retry_polls_after_one_second(self, client_class, monotonic):
         now = [0.0]
         monotonic.side_effect = lambda: now[0]
         client = client_class.return_value
         client.get_work.side_effect = [
-            BatchWorkResponse(status=WorkStatus.RETRY, retry_in=10),
+            BatchWorkResponse(status=WorkStatus.RETRY, retry_in=300),
             BatchWorkResponse(status=WorkStatus.ALL_WORK_COMPLETE),
         ]
         source = DispatcherTaskSource("localhost:9999", DummyTask)
         source.get_next_tasks()
-        now[0] = 9.99
+        now[0] = 0.99
         source.get_next_tasks()
         self.assertEqual(client.get_work.call_count, 1)
-        now[0] = 10.0
+        now[0] = 1.0
         source.get_next_tasks()
+        self.assertEqual(client.get_work.call_count, 2)
         self.assertTrue(source.is_exhausted)

@@ -122,6 +122,8 @@ def _install_signal_handlers(backend: VLLMBackendManager, task_manager: TaskMana
         except ValueError:
             # In threads / unsuitable contexts just ignore.
             pass
+    # A SIGTERM during a fetch is deferred, then run from the fetch's finally
+    # block once the work IDs are recorded. Give the source that handler to call.
     if isinstance(task_source, DispatcherTaskSource):
         task_source.shutdown_handler = _handler
 

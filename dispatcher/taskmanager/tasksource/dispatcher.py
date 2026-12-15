@@ -9,6 +9,8 @@ from dispatcher.models import WorkStatus
 from ..task.base import Task
 from .base import TaskSource
 
+RETRY_POLL_INTERVAL = 1.0
+
 class DispatcherTaskSource(TaskSource):
     """Task source that uses a Dispatcher server for task distribution and result collection."""
     
@@ -114,9 +116,9 @@ class DispatcherTaskSource(TaskSource):
                 self.logger.info("Dispatcher reports all work is complete")
                 self._is_exhausted = True
             elif resp.status == WorkStatus.RETRY:
-                self._next_fetch_at = time.monotonic() + max(resp.retry_in or 1, 1)
-                
-            # RETRY status means no work available right now, but maybe later
+                # Poll for released work and completion even when the server
+                # advertises a long retry delay.
+                self._next_fetch_at = time.monotonic() + RETRY_POLL_INTERVAL
             
             return []  # Return empty list for no new tasks
             
