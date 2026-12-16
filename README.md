@@ -344,12 +344,12 @@ srun bash -c "
 ```
 
 The Python signal handler in `cli.py`:
-1. Collects `work_id` from every active task's context.
+1. Waits for an in-progress fetch to return or time out and collects outstanding work IDs, including fetched tasks awaiting activation.
 2. Calls `POST /release` — the dispatcher marks those items as immediately reissuable.
 3. Closes the vLLM backend.
 4. Exits cleanly.
 
-Other workers pick up the released items within seconds, not after `work_timeout`.
+Other workers can pick up released items immediately. After a submission attempt, the worker drops the ID from shutdown cleanup. If the server never recorded the result, it reissues the item after `work_timeout`.
 
 > **Why ignore SIGTERM in the inner shell?** Singularity tears down the container's network stack when the shell process exits on SIGTERM, which would prevent the HTTP `POST /release` from completing. Ignoring the signal in bash lets the Python process handle it while the container network is still alive.
 

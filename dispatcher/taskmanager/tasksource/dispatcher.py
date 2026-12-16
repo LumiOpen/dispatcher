@@ -4,7 +4,7 @@ import time
 from typing import List
 
 from dispatcher.client import WorkClient
-from dispatcher.models import WorkStatus
+from dispatcher.models import WorkItem, WorkStatus
 
 from ..task.base import Task
 from .base import TaskSource
@@ -46,6 +46,17 @@ class DispatcherTaskSource(TaskSource):
         self.shutdown_handler = None
         self._next_fetch_at = 0.0
         self._unavailable_retry_delay = 1
+
+    def _submit_result(self, item):
+        try:
+            response = self.client.submit_results([item])
+            if response.status == WorkStatus.OK and response.count == 1:
+                self.logger.debug("Submitted result for work item %s", item.work_id)
+            else:
+                self.logger.warning("Result for work item %s was not confirmed", item.work_id)
+        finally:
+            # A later shutdown could otherwise release a peer's retry of this row.
+            self.outstanding_work_ids.discard(item.work_id)
 
     def _controller_unavailable(self):
         delay = self._unavailable_retry_delay
@@ -91,9 +102,7 @@ class DispatcherTaskSource(TaskSource):
                             self.logger.error(f"Error parsing JSON for work item {work_item.work_id}: {e}")
                             # Return an error to the dispatcher
                             work_item.set_result(json.dumps({"error": f"Failed to parse JSON: {e}"}))
-                            submitted = self.client.submit_results([work_item])
-                            if submitted.status == WorkStatus.OK and submitted.count == 1:
-                                self.outstanding_work_ids.discard(work_item.work_id)
+                            self._submit_result(work_item)
                             continue
                         
                         # Create a task with the data and work_item as context
@@ -104,9 +113,7 @@ class DispatcherTaskSource(TaskSource):
                         self.logger.exception(f"Error creating task for work item {work_item.work_id}: {e}")
                         # Return an error to the dispatcher
                         work_item.set_result(json.dumps({"error": f"Failed to create task: {str(e)}"}))
-                        submitted = self.client.submit_results([work_item])
-                        if submitted.status == WorkStatus.OK and submitted.count == 1:
-                            self.outstanding_work_ids.discard(work_item.work_id)
+                        self._submit_result(work_item)
                 
                 if tasks:
                     self.logger.debug(f"Created {len(tasks)} new tasks from Dispatcher")
@@ -148,22 +155,19 @@ class DispatcherTaskSource(TaskSource):
                         resp.released_count,
                     )
                 else:
-                    self.outstanding_work_ids.discard(work_item.work_id)
                     self.logger.debug(f"Released work item {work_item.work_id} for retry: {task.retry_reason}")
                 return
 
             work_item.set_result(json.dumps(result, ensure_ascii=False))
             
-            # Submit back to the dispatcher
-            resp = self.client.submit_results([work_item])
-            if resp.status == WorkStatus.OK and resp.count == 1:
-                self.outstanding_work_ids.discard(work_item.work_id)
-                self.logger.debug(f"Submitted result for work item {work_item.work_id} back to Dispatcher")
-            else:
-                self.logger.warning("Result for work item %s was not confirmed; it remains pending for timeout recovery", work_item.work_id)
-            
+            self._submit_result(work_item)
         except Exception as e:
             self.logger.exception(f"Error saving task result: {e}")
+        finally:
+            # TaskManager retires the task even if saving or releasing failed.
+            item = getattr(task, "context", None)
+            if isinstance(item, WorkItem):
+                self.outstanding_work_ids.discard(item.work_id)
     
     @property
     def is_exhausted(self) -> bool:

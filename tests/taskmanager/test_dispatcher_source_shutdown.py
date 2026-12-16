@@ -39,7 +39,7 @@ class TestFetchedWorkShutdown(unittest.TestCase):
         client.release_work.assert_called_once_with([0, 1, 2])
 
     @patch("dispatcher.taskmanager.tasksource.dispatcher.WorkClient")
-    def test_acknowledged_results_leave_only_unconfirmed_work(self, client_class):
+    def test_shutdown_skips_finished_tasks_even_after_unconfirmed_submission(self, client_class):
         client = client_class.return_value
         client.get_work.return_value = BatchWorkResponse(status=WorkStatus.OK, items=[
             WorkItem(work_id=i, content='{"x": 1}') for i in range(2)
@@ -52,7 +52,12 @@ class TestFetchedWorkShutdown(unittest.TestCase):
         tasks = source.get_next_tasks()
         source.save_task_result(tasks[0])
         source.save_task_result(tasks[1])
-        self.assertEqual(source.outstanding_work_ids, {1})
+        self.assertFalse(source.outstanding_work_ids)
+        with patch("dispatcher.taskmanager.cli.signal.signal"):
+            _install_signal_handlers(Mock(), TaskManager(), source)
+            with self.assertRaises(SystemExit):
+                source.shutdown_handler(signal.SIGTERM, None)
+        client.release_work.assert_not_called()
 
     @patch("dispatcher.taskmanager.tasksource.dispatcher.WorkClient")
     def test_signal_during_fetch_releases_returned_batch(self, client_class):
