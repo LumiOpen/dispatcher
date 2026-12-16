@@ -55,17 +55,17 @@ def get_work(batch_size: int = Query(1, ge=1)):
     if dt.all_work_complete():
         return BatchWorkResponse(status=WorkStatus.ALL_WORK_COMPLETE, items=[])
         
-    batch = dt.get_work_batch(batch_size)
+    batch = dt.get_work_batch(batch_size, include_assignments=True)
     if batch:
         items = []
-        for work_id, content in batch:
-            retry_count, max_retries = dt.get_retry_metadata(work_id)
+        for work_id, content, retry_count, assignment_id in batch:
             items.append(
                 WorkItem(
                     work_id=work_id,
                     content=content,
                     retry_count=retry_count,
-                    max_retries=max_retries,
+                    max_retries=dt.max_retries,
+                    assignment_id=assignment_id,
                 )
             )
         return BatchWorkResponse(status=WorkStatus.OK, items=items)
@@ -84,7 +84,7 @@ def submit_results(batch: BatchResultSubmission):
 @app.post("/release", response_model=ReleaseWorkResponse)
 def release_work(req: ReleaseWorkRequest):
     global dt
-    released_count = dt.release_work(req.work_ids)
+    released_count = dt.release_work(req.work_ids, req.assignment_ids)
     logging.info(f"Released {released_count}/{len(req.work_ids)} work items")
     return ReleaseWorkResponse(status=WorkStatus.OK, released_count=released_count)
 

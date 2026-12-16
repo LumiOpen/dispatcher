@@ -162,6 +162,19 @@ class TestServer(unittest.TestCase):
         reissued_ids = [i["work_id"] for i in data2["items"]]
         self.assertEqual(sorted(reissued_ids), sorted(work_ids))
 
+    def test_release_after_restart_only_accepts_current_assignments(self):
+        previous = self.client.get("/work").json()["items"][0]
+        server_mod.dt.close()
+        server_mod.dt = DataTracker(self.infile.name, self.outfile.name, self.checkpoint)
+        first, second = self.client.get("/work?batch_size=2").json()["items"]
+        self.assertEqual(first["retry_count"], previous["retry_count"])
+        response = self.client.post("/release", json={
+            "work_ids": [0, 1],
+            "assignment_ids": {"0": previous["assignment_id"], "1": second["assignment_id"]},
+        })
+        self.assertEqual(response.json()["released_count"], 1)
+        self.assertEqual(self.client.get("/work").json()["items"][0]["work_id"], 1)
+
     def test_release_unknown_ids(self):
         """Releasing unknown work_ids should return released_count=0."""
         release_resp = self.client.post("/release", json={"work_ids": [999, 1000]})

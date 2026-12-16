@@ -1,5 +1,5 @@
 from pydantic import BaseModel
-from typing import Optional, List
+from typing import Optional, List, Dict
 from enum import Enum
 
 class WorkStatus(str, Enum):
@@ -12,6 +12,7 @@ class WorkItem(BaseModel):
     work_id: int
     content: str
     result: Optional[str] = None  # This can be filled in after processing.
+    assignment_id: Optional[str] = None
     retry_count: int = 0
     max_retries: Optional[int] = None
 
@@ -34,6 +35,7 @@ class BatchResultResponse(BaseModel):
 
 class ReleaseWorkRequest(BaseModel):
     work_ids: List[int]
+    assignment_ids: Optional[Dict[int, str]] = None
 
 class ReleaseWorkResponse(BaseModel):
     status: WorkStatus

@@ -1,5 +1,5 @@
 import requests
-from typing import List
+from typing import Dict, List, Optional
 from dispatcher.models import (
     WorkItem,
     WorkStatus,
@@ -66,16 +66,19 @@ class WorkClient:
         data = resp.json()
         return BatchResultResponse(**data)
 
-    def release_work(self, work_ids: List[int]) -> ReleaseWorkResponse:
+    def release_work(
+        self, work_ids: List[int], *, assignment_ids: Optional[Dict[int, str]] = None
+    ) -> ReleaseWorkResponse:
         """Release in-flight work items back to the server for reissue.
 
+        Pass the assignment IDs from get_work to protect reissued items.
         Best-effort: returns released_count=0 on connection failure.
         """
         url = f"{self.server_url}/release"
-        body = ReleaseWorkRequest(work_ids=work_ids)
+        body = ReleaseWorkRequest(work_ids=work_ids, assignment_ids=assignment_ids)
 
         try:
-            resp = requests.post(url, json=body.dict(), timeout=CONTROLLER_TIMEOUT)
+            resp = requests.post(url, json=body.dict(exclude_none=True), timeout=CONTROLLER_TIMEOUT)
         except (requests.ConnectionError, requests.Timeout):
             return ReleaseWorkResponse(status=WorkStatus.SERVER_UNAVAILABLE, released_count=0)
 
