@@ -94,7 +94,19 @@ class TestDataTracker(unittest.TestCase):
         with open(self.outfile.name, "wb") as f:
             f.write(b"result_0\n")
 
-        for contents in ("{", "[]", "null"):
+        expected = {
+            "last_processed_work_id": 0,
+            "input_offset": len(b"row_content_0\n"),
+            "output_offset": len(b"result_0\n"),
+        }
+        invalid = ["{", "[]", "null"]
+        for field in expected:
+            invalid.append(json.dumps({k: v for k, v in expected.items() if k != field}))
+            below_minimum = -2 if field == "last_processed_work_id" else -1
+            for value in ("bad", None, True, 1.0, below_minimum):
+                invalid.append(json.dumps({**expected, field: value}))
+
+        for contents in invalid:
             with self.subTest(contents=contents):
                 with open(self.checkpoint, "w") as f:
                     f.write(contents)
@@ -104,11 +116,7 @@ class TestDataTracker(unittest.TestCase):
                     self.assertIn("Invalid checkpoint JSON", logs.output[0])
                     self.assertEqual(dt.get_work_batch(1)[0], (1, "row_content_1"))
                     with open(self.checkpoint) as f:
-                        self.assertEqual(json.load(f), {
-                            "last_processed_work_id": 0,
-                            "input_offset": len(b"row_content_0\n"),
-                            "output_offset": len(b"result_0\n"),
-                        })
+                        self.assertEqual(json.load(f), expected)
                 finally:
                     dt.infile.close()
                     dt.outfile.close()

@@ -154,7 +154,12 @@ class DataTracker:
                     cp = json.load(f)
             except json.JSONDecodeError:
                 cp = None
-            if not isinstance(cp, dict):
+            minimums = {"last_processed_work_id": -1, "input_offset": 0, "output_offset": 0}
+            # JSON booleans decode to a subclass of int, but are not valid positions.
+            if not isinstance(cp, dict) or any(
+                type(cp.get(field)) is not int or cp[field] < minimum
+                for field, minimum in minimums.items()
+            ):
                 logging.warning("Invalid checkpoint JSON; recovering from output start.")
                 rejected_checkpoint = True
                 cp = {}
