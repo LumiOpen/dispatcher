@@ -344,12 +344,12 @@ srun bash -c "
 ```
 
 The Python signal handler in `cli.py`:
-1. Waits for an in-progress fetch to return or time out and collects outstanding work IDs, including fetched tasks awaiting activation.
-2. Calls `POST /release` — the dispatcher marks those items as immediately reissuable.
+1. Waits for an in-progress fetch to return or time out and collects outstanding assignments, including fetched tasks awaiting activation.
+2. Calls `POST /release` with work IDs and assignment IDs. The dispatcher releases only matching assignments, so a late shutdown cannot release a peer’s reissued work.
 3. Closes the vLLM backend.
 4. Exits cleanly.
 
-Other workers can pick up released items immediately. After a submission attempt, the worker drops the ID from shutdown cleanup. If the server never recorded the result, it reissues the item after `work_timeout`.
+Other workers can pick up released items immediately. If submission is unconfirmed, the worker keeps the assignment ID for shutdown cleanup. With an older controller that supplies no assignment ID, unconfirmed work is left to the work timeout.
 
 > **Why ignore SIGTERM in the inner shell?** Singularity tears down the container's network stack when the shell process exits on SIGTERM, which would prevent the HTTP `POST /release` from completing. Ignoring the signal in bash lets the Python process handle it while the container network is still alive.
 
@@ -499,11 +499,12 @@ while True:
         client.submit_results(resp.items)
 ```
 
-To release items back to the queue (e.g., in a SIGTERM handler):
+Each fetch supplies an `assignment_id` for each item. Include it when releasing work, including in a SIGTERM handler. Older clients can still release by work ID alone, but those requests cannot distinguish a reissued row. Upgrade the server before the workers to enable this check.
 
 ```python
 work_ids = [item.work_id for item in in_flight_items]
-client.release_work(work_ids)
+assignment_ids = {item.work_id: item.assignment_id for item in in_flight_items}
+client.release_work(work_ids, assignment_ids=assignment_ids)
 ```
 
 ---

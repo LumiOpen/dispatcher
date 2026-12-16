@@ -4,6 +4,7 @@ import json
 import logging
 import heapq
 import threading
+import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 
@@ -88,6 +89,7 @@ class DataTracker:
         self.last_checkpoint_time = time.time()
         self.expired_reissues = 0
 
+        self._run_id = uuid.uuid4().hex
         self.issued = {}            # work_id -> (content, input_offset, retry_count, issued_at)
         self.issued_heap = []       # min-heap of (timestamp, work_id); uses lazy deletion
         self.pending_write = {}     # work_id -> result
@@ -185,7 +187,11 @@ class DataTracker:
             return remaining == 0 and len(self.issued) == 0 and len(self.pending_write) == 0
 
 
-    def get_work_batch(self, batch_size=1):
+    def _assignment_id(self, work_id, retry_count):
+        # Retry counts start over when the controller restarts.
+        return f"{self._run_id}:{work_id}:{retry_count}"
+
+    def get_work_batch(self, batch_size=1, *, include_assignments=False):
         batch = []
         with self._measured_state_lock():
             now = time.time()
@@ -248,12 +254,18 @@ class DataTracker:
                 content = line.rstrip("\n")
                 input_offset = self.infile.tell()
                 batch.append(self._track_issued_work(now, content, input_offset))
+            if batch and include_assignments:
+                # Snapshot the assignment before another fetch can reissue it.
+                return [
+                    (i, content, self.issued[i][2], self._assignment_id(i, self.issued[i][2]))
+                    for i, content in batch
+                ]
         if batch:
             return batch
         return None
 
 
-    def release_work(self, work_ids):
+    def release_work(self, work_ids, assignment_ids=None):
         """Release in-flight work items so they can be reissued immediately.
 
         Called when a worker job is preempted (e.g. SIGTERM) and wants to return
@@ -292,6 +304,10 @@ class DataTracker:
             for work_id in work_ids:
                 if work_id in self.issued and work_id not in self.pending_write:
                     content, input_offset, retry_count, _ = self.issued[work_id]
+                    if (assignment_ids is not None
+                            and assignment_ids.get(work_id) != self._assignment_id(work_id, retry_count)):
+                        logging.info("Ignoring stale release for work item %s", work_id)
+                        continue
                     self.issued[work_id] = (content, input_offset, retry_count, self.ALWAYS_EXPIRED_TIMESTAMP)
                     heapq.heappush(self.issued_heap, (self.ALWAYS_EXPIRED_TIMESTAMP, work_id))
                     released += 1

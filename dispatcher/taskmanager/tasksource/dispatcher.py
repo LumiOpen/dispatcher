@@ -40,23 +40,39 @@ class DispatcherTaskSource(TaskSource):
         
         self._is_exhausted = False
         # Includes fetched items that have not reached TaskManager.active_tasks.
-        self.outstanding_work_ids = set()
+        self.outstanding_assignments = {}
         self.fetch_in_progress = False
         self.deferred_signal = None
         self.shutdown_handler = None
         self._next_fetch_at = 0.0
         self._unavailable_retry_delay = 1
 
+    def _forget_assignment(self, item):
+        if self.outstanding_assignments.get(item.work_id) == item.assignment_id:
+            self.outstanding_assignments.pop(item.work_id, None)
+
     def _submit_result(self, item):
+        # Without an assignment ID an old controller cannot check a later
+        # shutdown release. Let its work timeout handle unconfirmed results.
         try:
             response = self.client.submit_results([item])
             if response.status == WorkStatus.OK and response.count == 1:
+                self._forget_assignment(item)
                 self.logger.debug("Submitted result for work item %s", item.work_id)
             else:
                 self.logger.warning("Result for work item %s was not confirmed", item.work_id)
         finally:
-            # A later shutdown could otherwise release a peer's retry of this row.
-            self.outstanding_work_ids.discard(item.work_id)
+            if item.assignment_id is None:
+                self._forget_assignment(item)
+
+    def release_assignments(self, assignments):
+        ids = list(assignments)
+        # Older controllers return no assignment IDs.
+        if all(value is None for value in assignments.values()):
+            return self.client.release_work(ids)
+        return self.client.release_work(ids, assignment_ids={
+            key: value for key, value in assignments.items() if value is not None
+        })
 
     def _controller_unavailable(self):
         delay = self._unavailable_retry_delay
@@ -75,7 +91,7 @@ class DispatcherTaskSource(TaskSource):
                 resp = self.client.get_work(batch_size=self.batch_size)
                 # Record ownership before a deferred signal can run cleanup.
                 if resp.status == WorkStatus.OK:
-                    self.outstanding_work_ids.update(item.work_id for item in resp.items)
+                    self.outstanding_assignments.update((item.work_id, item.assignment_id) for item in resp.items)
             finally:
                 self.fetch_in_progress = False
                 if self.deferred_signal is not None:
@@ -145,29 +161,31 @@ class DispatcherTaskSource(TaskSource):
 
             # If the task should be retried, release the work item back to the dispatcher
             if task.should_retry():
-                resp = self.client.release_work([work_item.work_id])
+                resp = self.release_assignments({work_item.work_id: work_item.assignment_id})
                 if resp.status != WorkStatus.OK or resp.released_count != 1:
                     self.logger.warning(
                         "Failed to release retry work item %s immediately; status=%s released_count=%s. "
-                        "It will be retried after dispatcher timeout.",
+                        "The assignment may have expired.",
                         work_item.work_id,
                         resp.status,
                         resp.released_count,
                     )
                 else:
+                    self._forget_assignment(work_item)
                     self.logger.debug(f"Released work item {work_item.work_id} for retry: {task.retry_reason}")
                 return
 
             work_item.set_result(json.dumps(result, ensure_ascii=False))
             
             self._submit_result(work_item)
+
         except Exception as e:
             self.logger.exception(f"Error saving task result: {e}")
         finally:
-            # TaskManager retires the task even if saving or releasing failed.
+            # Legacy assignments cannot safely outlive TaskManager.active_tasks.
             item = getattr(task, "context", None)
-            if isinstance(item, WorkItem):
-                self.outstanding_work_ids.discard(item.work_id)
+            if isinstance(item, WorkItem) and item.assignment_id is None:
+                self._forget_assignment(item)
     
     @property
     def is_exhausted(self) -> bool:

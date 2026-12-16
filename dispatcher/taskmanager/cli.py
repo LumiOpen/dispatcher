@@ -87,20 +87,20 @@ def _install_signal_handlers(backend: VLLMBackendManager, task_manager: TaskMana
         logger.info("Signal %d received, releasing in-flight work", signum)
 
         # The source owns fetched items even before TaskManager activates them.
-        work_ids = list(task_source.outstanding_work_ids) if isinstance(task_source, DispatcherTaskSource) else []
-        if work_ids:
+        assignments = task_source.outstanding_assignments if isinstance(task_source, DispatcherTaskSource) else {}
+        if assignments:
             try:
-                resp = task_source.client.release_work(work_ids)
-                if resp.status != WorkStatus.OK or resp.released_count != len(work_ids):
+                resp = task_source.release_assignments(assignments)
+                if resp.status != WorkStatus.OK or resp.released_count != len(assignments):
                     logger.warning(
                         "Released %d/%d in-flight work items during shutdown; status=%s. "
-                        "Unreleased items will be retried after dispatcher timeout.",
+                        "Items may have completed or been reassigned.",
                         resp.released_count,
-                        len(work_ids),
+                        len(assignments),
                         resp.status,
                     )
                 else:
-                    logger.info("Released %d/%d work items", resp.released_count, len(work_ids))
+                    logger.info("Released %d/%d work items", resp.released_count, len(assignments))
             except Exception:
                 logger.exception(
                     "Error while releasing work items during signal %d handling",
