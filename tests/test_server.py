@@ -110,6 +110,76 @@ class TestServer(unittest.TestCase):
         self.assertIn("wait_avg_ms", status_data["lock_stats"])
         self.assertIn("hold_avg_ms", status_data["lock_stats"])
 
+    def test_trailing_newline_result_stays_one_line_after_restart(self):
+        server_mod.dt.checkpoint_interval = 3600
+        first = self.client.get("/work?batch_size=2").json()["items"][0]
+        first["result"] = '{"id": 0}\n'
+        self.assertEqual(self.client.post("/results", json={"items": [first]}).status_code, 200)
+        with open(self.outfile.name, "rb") as f:
+            self.assertEqual(f.read(), b'{"id": 0}\n')
+
+        # Simulate a crash without DataTracker.close() writing a checkpoint.
+        server_mod.dt.infile.close()
+        server_mod.dt.outfile.close()
+        self.assertFalse(os.path.exists(self.checkpoint))
+        server_mod.dt = DataTracker(self.infile.name, self.outfile.name, self.checkpoint)
+
+        remaining = self.client.get("/work?batch_size=2").json()["items"]
+        self.assertEqual([item["work_id"] for item in remaining], [1, 2])
+        for item in remaining:
+            item["result"] = json.dumps({"id": item["work_id"]})
+        self.assertEqual(self.client.post("/results", json={"items": remaining}).status_code, 200)
+        with open(self.outfile.name) as f:
+            self.assertEqual([json.loads(line)["id"] for line in f], [0, 1, 2])
+
+    def test_escaped_json_newline_is_accepted(self):
+        item = self.client.get("/work").json()["items"][0]
+        text = "first line\nsecond line"
+        item["result"] = json.dumps({"text": text}, ensure_ascii=False)
+
+        response = self.client.post("/results", json={"items": [item]})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["count"], 1)
+        with open(self.outfile.name, "rb") as f:
+            lines = f.readlines()
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(json.loads(lines[0])["text"], text)
+
+    def test_pretty_json_line_break_is_rejected_then_can_be_resubmitted(self):
+        item = self.client.get("/work").json()["items"][0]
+        result = {"text": "first line\nsecond line"}
+        item["result"] = json.dumps(result, indent=2)
+
+        response = self.client.post("/results", json={"items": [item]})
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(server_mod.dt.last_processed_work_id, -1)
+        with open(self.outfile.name, "rb") as f:
+            self.assertEqual(f.read(), b"")
+
+        item["result"] = json.dumps(result, ensure_ascii=False)
+        response = self.client.post("/results", json={"items": [item]})
+        self.assertEqual(response.status_code, 200)
+        with open(self.outfile.name, "rb") as f:
+            lines = f.readlines()
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(json.loads(lines[0]), result)
+
+    def test_rejects_multiline_batch_before_accepting_any_result(self):
+        items = self.client.get("/work?batch_size=2").json()["items"]
+        items[0]["result"] = "done_0"
+        for invalid in ("bad\nbreak", "bad\rbreak", "bad\n\n", None):
+            with self.subTest(invalid=invalid):
+                items[1]["result"] = invalid
+                self.assertEqual(self.client.post("/results", json={"items": items}).status_code, 422)
+                self.assertEqual(server_mod.dt.last_processed_work_id, -1)
+                with open(self.outfile.name, "rb") as f:
+                    self.assertEqual(f.read(), b"")
+
+        items[1]["result"] = "done_1\r\n"
+        self.assertEqual(self.client.post("/results", json={"items": items}).status_code, 200)
+        with open(self.outfile.name, "rb") as f:
+            self.assertEqual(f.read(), b"done_0\ndone_1\n")
+
     def test_all_work_complete(self):
         """
         Test processing all work. Then confirm we eventually get all_work_complete.

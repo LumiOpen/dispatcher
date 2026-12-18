@@ -42,6 +42,197 @@ class TestDataTracker(unittest.TestCase):
         self.assertEqual(dt.next_work_id, 0)
         dt.close()
 
+    def test_restart_before_first_periodic_checkpoint(self):
+        dt = DataTracker(self.infile.name, self.outfile.name, self.checkpoint,
+                         checkpoint_interval=3600)
+        first = dt.get_work_batch(2)
+        dt.complete_work_batch([(first[0][0], "result_0")])
+        dt.outfile.close()  # Simulate abrupt exit without DataTracker.close().
+        dt.infile.close()
+        self.assertFalse(os.path.exists(self.checkpoint))
+
+        resumed = DataTracker(self.infile.name, self.outfile.name, self.checkpoint,
+                              checkpoint_interval=3600)
+        next_item = resumed.get_work_batch(1)[0]
+        self.assertEqual(next_item, (1, "row_content_1"))
+        resumed.complete_work_batch([(next_item[0], "result_1")])
+        resumed.outfile.close()
+        resumed.infile.close()
+        self.assertFalse(os.path.exists(self.checkpoint))
+
+        again = DataTracker(self.infile.name, self.outfile.name, self.checkpoint)
+        self.assertEqual(again.get_work_batch(1)[0], (2, "row_content_2"))
+        with open(self.outfile.name, "r") as f:
+            self.assertEqual(f.readlines(), ["result_0\n", "result_1\n"])
+        again.close()
+
+    def test_missing_checkpoint_and_partial_output(self):
+        with open(self.outfile.name, "wb") as f:
+            f.write(b"result_0\npartial")
+        dt = DataTracker(self.infile.name, self.outfile.name, self.checkpoint)
+        self.assertEqual(dt.get_work_batch(1)[0][0], 1)
+        with open(self.outfile.name, "rb") as f:
+            self.assertEqual(f.read(), b"result_0\n")
+        dt.close()
+
+        # The checkpoint written on close must also point past recovered input.
+        again = DataTracker(self.infile.name, self.outfile.name, self.checkpoint)
+        self.assertEqual(again.get_work_batch(1)[0], (1, "row_content_1"))
+        again.close()
+
+    def test_empty_checkpoint_recovers_output(self):
+        with open(self.checkpoint, "w"):
+            pass
+        with open(self.outfile.name, "wb") as f:
+            f.write(b"result_0\n")
+
+        dt = DataTracker(self.infile.name, self.outfile.name, self.checkpoint)
+        self.assertEqual(dt.get_work_batch(1)[0], (1, "row_content_1"))
+        dt.close()
+
+    def test_invalid_checkpoint_recovers_output_and_is_replaced(self):
+        with open(self.outfile.name, "wb") as f:
+            f.write(b"result_0\n")
+
+        expected = {
+            "last_processed_work_id": 0,
+            "input_offset": len(b"row_content_0\n"),
+            "output_offset": len(b"result_0\n"),
+        }
+        invalid = ["{", "[]", "null"]
+        for field in expected:
+            invalid.append(json.dumps({k: v for k, v in expected.items() if k != field}))
+            below_minimum = -2 if field == "last_processed_work_id" else -1
+            for value in ("bad", None, True, 1.0, below_minimum):
+                invalid.append(json.dumps({**expected, field: value}))
+
+        for contents in invalid:
+            with self.subTest(contents=contents):
+                with open(self.checkpoint, "w") as f:
+                    f.write(contents)
+                with self.assertLogs(level="WARNING") as logs:
+                    dt = DataTracker(self.infile.name, self.outfile.name, self.checkpoint)
+                try:
+                    self.assertIn("Invalid checkpoint JSON", logs.output[0])
+                    self.assertEqual(dt.get_work_batch(1)[0], (1, "row_content_1"))
+                    with open(self.checkpoint) as f:
+                        self.assertEqual(json.load(f), expected)
+                finally:
+                    dt.infile.close()
+                    dt.outfile.close()
+
+    def test_partial_output_after_checkpoint_is_retried(self):
+        dt = DataTracker(self.infile.name, self.outfile.name, self.checkpoint)
+        first = dt.get_work_batch(1)[0]
+        dt.complete_work_batch([(first[0], "result_0")])
+        dt._write_checkpoint()
+        dt.outfile.write(b"partial")
+        dt.outfile.close()
+        dt.infile.close()
+
+        resumed = DataTracker(self.infile.name, self.outfile.name, self.checkpoint)
+        self.assertEqual(resumed.get_work_batch(1)[0], (1, "row_content_1"))
+        with open(self.outfile.name, "rb") as f:
+            self.assertEqual(f.read(), b"result_0\n")
+        resumed.close()
+
+    def test_recovered_input_offset_survives_another_restart(self):
+        dt = DataTracker(self.infile.name, self.outfile.name, self.checkpoint,
+                         checkpoint_interval=3600)
+        dt._write_checkpoint()
+        first = dt.get_work_batch(2)
+        dt.complete_work_batch([(first[0][0], "result_0")])
+        dt.infile.close()
+        dt.outfile.close()
+
+        resumed = DataTracker(self.infile.name, self.outfile.name, self.checkpoint)
+        self.assertEqual(resumed.get_work_batch(2)[0], (1, "row_content_1"))
+        resumed.close()
+
+        again = DataTracker(self.infile.name, self.outfile.name, self.checkpoint)
+        self.assertEqual(again.get_work_batch(1)[0], (1, "row_content_1"))
+        again.close()
+
+    def test_checkpoint_ahead_of_output_is_replaced_before_reissuing_work(self):
+        dt = DataTracker(self.infile.name, self.outfile.name, self.checkpoint,
+                         checkpoint_interval=3600)
+        first = dt.get_work_batch(2)
+        dt.complete_work_batch([(work_id, f"result_{work_id}") for work_id, _ in first])
+        dt._write_checkpoint()
+        dt.infile.close()
+        dt.outfile.close()
+        with open(self.outfile.name, "rb+") as f:
+            f.truncate(len(b"result_0\n"))
+
+        resumed = DataTracker(self.infile.name, self.outfile.name, self.checkpoint,
+                              checkpoint_interval=3600)
+        with open(self.checkpoint) as f:
+            self.assertEqual(json.load(f)["output_offset"], len(b"result_0\n"))
+        work = resumed.get_work_batch(2)
+        self.assertEqual([work_id for work_id, _ in work], [1, 2])
+        resumed.complete_work_batch([(work_id, f"a_longer_result_{work_id}") for work_id, _ in work])
+        resumed.infile.close()
+        resumed.outfile.close()
+
+        again = DataTracker(self.infile.name, self.outfile.name, self.checkpoint)
+        self.assertEqual(again.get_work_batch(1)[0], (3, "row_content_3"))
+        with open(self.outfile.name) as f:
+            self.assertEqual(f.readlines(), ["result_0\n", "a_longer_result_1\n", "a_longer_result_2\n"])
+        again.infile.close()
+        again.outfile.close()
+
+        # The output can fall behind a replacement checkpoint after another node crash.
+        with open(self.outfile.name, "rb+") as f:
+            f.truncate(0)
+        recovered = DataTracker(self.infile.name, self.outfile.name, self.checkpoint)
+        self.assertEqual(recovered.get_work_batch(1)[0], (0, "row_content_0"))
+        recovered.close()
+
+    def test_output_longer_than_input_is_preserved(self):
+        matched_output = b"".join(f"result_{i}\n".encode() for i in range(7))
+        for extra_output in (b"result_7\n", b"partial"):
+            with self.subTest(extra_output=extra_output):
+                output = matched_output + extra_output
+                with open(self.outfile.name, "wb") as f:
+                    f.write(output)
+                with self.assertRaisesRegex(ValueError, "has more rows than input"):
+                    DataTracker(self.infile.name, self.outfile.name, self.checkpoint)
+                with open(self.outfile.name, "rb") as f:
+                    self.assertEqual(f.read(), output)
+                self.assertFalse(os.path.exists(self.checkpoint))
+
+    def test_checkpoint_past_shorter_input_preserves_output_and_checkpoint(self):
+        dt = DataTracker(self.infile.name, self.outfile.name, self.checkpoint)
+        dt.complete_work_batch([(work_id, f"result_{work_id}") for work_id, _ in dt.get_work_batch(2)])
+        dt.close()
+        with open(self.checkpoint, "rb") as f:
+            checkpoint = f.read()
+        with open(self.infile.name, "wb") as f:
+            f.write(b"row_content_0\n")
+
+        with self.assertRaisesRegex(ValueError, "points past the end of input"):
+            DataTracker(self.infile.name, self.outfile.name, self.checkpoint)
+        with open(self.outfile.name, "rb") as f:
+            self.assertEqual(f.read(), b"result_0\nresult_1\n")
+        with open(self.checkpoint, "rb") as f:
+            self.assertEqual(f.read(), checkpoint)
+
+    def test_multiline_batch_is_rejected_atomically(self):
+        dt = DataTracker(self.infile.name, self.outfile.name, self.checkpoint)
+        work = dt.get_work_batch(2)
+        with self.assertRaises(ValueError):
+            dt.complete_work_batch([(work[0][0], "result_0"),
+                                    (work[1][0], "bad\nresult")])
+        self.assertEqual(dt.last_processed_work_id, -1)
+        with open(self.outfile.name, "rb") as f:
+            self.assertEqual(f.read(), b"")
+
+        dt.complete_work_batch([(work[0][0], "result_0\n"),
+                                (work[1][0], "result_1\r\n")])
+        with open(self.outfile.name, "rb") as f:
+            self.assertEqual(f.read(), b"result_0\nresult_1\n")
+        dt.close()
+
     def test_get_work_batch_and_reissue(self):
         dt = DataTracker(self.infile.name, self.outfile.name, self.checkpoint,
                          work_timeout=WORK_TIMEOUT, checkpoint_interval=CHECKPOINT_INTERVAL)
