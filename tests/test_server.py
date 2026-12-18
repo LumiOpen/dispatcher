@@ -2,8 +2,8 @@ import os
 import tempfile
 import json
 import logging
-import threading
 import unittest
+from unittest.mock import Mock, patch
 import h11
 from fastapi.testclient import TestClient
 import dispatcher.server as server_mod
@@ -272,34 +272,26 @@ class TestServer(unittest.TestCase):
 
 
 class TestServerShutdown(unittest.TestCase):
-    def test_background_shutdown_signals_uvicorn_server(self):
-        """Completion watcher should ask uvicorn to exit, not just its thread."""
-        class CompleteTracker:
-            def all_work_complete(self):
-                return True
+    def test_background_shutdown_waits_for_completion_grace_period(self):
+        tracker = Mock()
+        tracker.all_work_complete.side_effect = [False, True, True]
+        server = Mock(should_exit=False)
+        sleeps = []
 
-        class FakeServer:
-            should_exit = False
+        def sleep(seconds):
+            self.assertFalse(server.should_exit)
+            sleeps.append((seconds, tracker.all_work_complete.call_count))
 
-        old_dt = server_mod.dt
-        old_server = server_mod.server
-        old_interval = server_mod.shutdown_interval
-        fake_server = FakeServer()
-        try:
-            server_mod.dt = CompleteTracker()
-            server_mod.server = fake_server
-            server_mod.shutdown_interval = 0.01
+        with (
+            patch.object(server_mod, "dt", tracker),
+            patch.object(server_mod, "server", server),
+            patch.object(server_mod.time, "sleep", side_effect=sleep),
+        ):
+            server_mod.background_shutdown()
 
-            thread = threading.Thread(target=server_mod.background_shutdown)
-            thread.start()
-            thread.join(timeout=1)
-
-            self.assertFalse(thread.is_alive())
-            self.assertTrue(fake_server.should_exit)
-        finally:
-            server_mod.dt = old_dt
-            server_mod.server = old_server
-            server_mod.shutdown_interval = old_interval
+        self.assertEqual(sleeps, [(5, 0), (5, 1), (5, 2)])
+        self.assertEqual(tracker.all_work_complete.call_count, 3)
+        self.assertTrue(server.should_exit)
 
 if __name__ == "__main__":
     unittest.main()

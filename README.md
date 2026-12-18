@@ -344,12 +344,12 @@ srun bash -c "
 ```
 
 The Python signal handler in `cli.py`:
-1. Collects `work_id` from every active task's context.
+1. Waits for an in-progress fetch to return or time out and collects outstanding work IDs, including fetched tasks awaiting activation.
 2. Calls `POST /release` — the dispatcher marks those items as immediately reissuable.
 3. Closes the vLLM backend.
 4. Exits cleanly.
 
-Other workers pick up the released items within seconds, not after `work_timeout`.
+Other workers can pick up released items immediately. After a submission attempt, the worker drops the ID from shutdown cleanup. If the server never recorded the result, it reissues the item after `work_timeout`.
 
 > **Why ignore SIGTERM in the inner shell?** Singularity tears down the container's network stack when the shell process exits on SIGTERM, which would prevent the HTTP `POST /release` from completing. Ignoring the signal in bash lets the Python process handle it while the container network is still alive.
 
@@ -428,7 +428,7 @@ dispatcher-server --infile INPUT --outfile OUTPUT [options]
 
 `GET /work` returns one of three statuses:
 - `OK` — items included in response; process them and call `POST /results`
-- `RETRY` — all input consumed but some items still in-flight; poll again in `retry_in` seconds
+- `RETRY` — all input has been issued and some items are still in flight. `retry_in` is a polling hint. The task runner polls after one second to pick up released work and see completion promptly.
 - `ALL_WORK_COMPLETE` — everything done; workers should exit
 
 `POST /results` returns HTTP 422 and rejects the whole batch if any item's `result` is missing, is null, or contains an embedded line break. A single trailing LF or CRLF is accepted, as are escaped newlines inside a JSON result. `WorkClient.submit_results` raises `HTTPError` on a 422. A `dispatcher-task-run` worker logs the error and the rejected work can be reissued after its work timeout.
@@ -489,7 +489,8 @@ while True:
         break
 
     elif resp.status == WorkStatus.RETRY:
-        time.sleep(resp.retry_in)
+        # Poll promptly for released work and completion.
+        time.sleep(1)
         continue
 
     elif resp.status == WorkStatus.SERVER_UNAVAILABLE:
