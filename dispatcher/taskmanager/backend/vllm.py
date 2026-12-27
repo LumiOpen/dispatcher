@@ -4,6 +4,7 @@ import time
 import requests
 import sys
 import os
+import signal
 from typing import Dict, Any, Optional, List
 
 from openai import OpenAI
@@ -56,6 +57,7 @@ class VLLMServerManager:
         disable_output: bool = False,
         enforce_eager: bool = False,
         extra_vllm_args: Optional[List[str]] = None,
+        server_manager: Optional['VLLMServerManager'] = None,
     ) -> 'VLLMServerManager':
         """
         Launches the vLLM OpenAI API server and waits for it to become healthy.
@@ -111,7 +113,32 @@ class VLLMServerManager:
         logger.info(f"Launching vLLM server with command: {' '.join(cmd)}")
         process = None
         try:
-            process = subprocess.Popen(cmd, stdout=stdout, stderr=stderr, text=True)
+            # Block shutdown signals until the process handle is registered with
+            # the server manager. Otherwise a signal can arrive after Popen but
+            # before the child is available to the signal handler's close().
+            blocked_signals = getattr(signal, "pthread_sigmask", None)
+            previous_mask = None
+            if blocked_signals:
+                previous_mask = blocked_signals(
+                    signal.SIG_BLOCK,
+                    {signal.SIGINT, signal.SIGTERM},
+                )
+            try:
+                popen_kwargs = {
+                    "stdout": stdout,
+                    "stderr": stderr,
+                    "text": True,
+                }
+                if blocked_signals:
+                    popen_kwargs["preexec_fn"] = (
+                        lambda: blocked_signals(signal.SIG_SETMASK, previous_mask)
+                    )
+                process = subprocess.Popen(cmd, **popen_kwargs)
+                if server_manager:
+                    server_manager.process = process
+            finally:
+                if blocked_signals:
+                    blocked_signals(signal.SIG_SETMASK, previous_mask)
 
             logger.info(f"vLLM server process started (PID: {process.pid}). Waiting up to {startup_timeout} seconds for health check...")
 
@@ -216,28 +243,24 @@ class VLLMBackendManager(BackendManager):
         self.last_health_check = 0
         self.last_health_status = False
         self.server_manager = None
-        
+        self._launch_options = {
+            "model_name": model_name,
+            "host": host,
+            "port": port,
+            "tensor_parallel_size": tensor_parallel_size,
+            "gpu_memory_utilization": gpu_memory_utilization,
+            "api_key": api_key,
+            "chat_template": chat_template,
+            "max_model_len": max_model_len,
+            "startup_timeout": startup_timeout,
+            "disable_output": disable_output,
+            "enforce_eager": enforce_eager,
+            "extra_vllm_args": extra_vllm_args,
+        }
+
         # Launch the vLLM server if requested
         if launch_server:
-            try:
-                self.server_manager = VLLMServerManager.launch_and_wait(
-                    model_name=model_name,
-                    host=host,
-                    port=port,
-                    tensor_parallel_size=tensor_parallel_size,
-                    gpu_memory_utilization=gpu_memory_utilization,
-                    api_key=api_key,
-                    chat_template=chat_template,
-                    max_model_len=max_model_len,
-                    startup_timeout=startup_timeout,
-                    disable_output=disable_output,
-                    enforce_eager=enforce_eager,
-                    extra_vllm_args=extra_vllm_args,
-                )
-                self.logger.info(f"Launched vLLM server for model {model_name}")
-            except Exception as e:
-                self.logger.error(f"Failed to launch vLLM server: {e}")
-                raise
+            self.launch()
         
         # Initialize OpenAI client
         try:
@@ -250,6 +273,23 @@ class VLLMBackendManager(BackendManager):
             self.logger.info(f"Initialized OpenAI client for vLLM API at {self.api_url} with model {self.model_name}")
         except Exception as e:
             self.logger.error(f"Failed to initialize OpenAI client: {e}")
+            raise
+
+    def launch(self) -> None:
+        """Start and health-check the local vLLM server."""
+        if self.server_manager:
+            return
+
+        self.server_manager = VLLMServerManager(None)
+        try:
+            self.server_manager = VLLMServerManager.launch_and_wait(
+                **self._launch_options,
+                server_manager=self.server_manager,
+            )
+            self.logger.info(f"Launched vLLM server for model {self.model_name}")
+        except Exception as e:
+            self.logger.error(f"Failed to launch vLLM server: {e}")
+            self.server_manager = None
             raise
 
     def process(self, request: Request) -> Response:
