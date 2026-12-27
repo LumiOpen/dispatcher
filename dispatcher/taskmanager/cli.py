@@ -180,7 +180,7 @@ def run(
         model_name=model,
         host=host,
         port=port,
-        launch_server=launch_vllm,
+        launch_server=False,
         tensor_parallel_size=tensor_parallel,
         chat_template=chat_template,
         max_model_len=max_model_len,
@@ -194,6 +194,9 @@ def run(
     manager = TaskManager(num_workers=workers)
 
     _install_signal_handlers(backend, manager, source)
+
+    if launch_vllm:
+        backend.launch()
 
     manager.process_tasks(source, backend)
 
